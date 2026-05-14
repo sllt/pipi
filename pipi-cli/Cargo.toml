@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "pipi-cli"
+version = "0.13.0"
+edition = "2021"
+description = "pipi cli website generator"
+license = "Apache-2.0"
+homepage = "https://docs.rs/pipi-cli"
+documentation = "https://docs.rs/pipi-cli"
+
+[profile.release]
+strip = true
+
+[lib]
+name = "pipi_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pipi"
+path = "src/bin/main.rs"
+required-features = []
+
+
+[features]
+default = []
+
+[dependencies]
