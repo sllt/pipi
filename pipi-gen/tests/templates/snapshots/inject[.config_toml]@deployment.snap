@@ -1,0 +1,9 @@
+---
+source: pipi-gen/tests/templates/deployment.rs
+expression: "fs::read_to_string(tree_fs.root.join(\".cargo\").join(\"config.toml\")).expect(\".cargo/config.toml not exists\")"
+---
+[alias]
+pipi = "run --"
+pipi-tool = "run --"
+
+playground = "run --example playground"
