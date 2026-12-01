@@ -86,7 +86,7 @@ jobs:
           package_list=$(mktemp)
           trap 'rm -f "$package_list"' EXIT
           cargo package --list > "$package_list"
-          rg --fixed-strings --line-regexp 'build/embedded_assets.rs' "$package_list"
+          grep -Fx 'build/embedded_assets.rs' "$package_list"
 
   redis-boundaries:
     name: Redis ownership and clearing regressions
@@ -150,5 +150,5 @@ jobs:
             base_template/assets/i18n/_shared.ftl \
             base_template/.cargo/config.toml.t \
             base_template/.github/workflows/ci.yaml.t; do
-            rg --fixed-strings --line-regexp "$source" "$package_list"
+            grep -Fx "$source" "$package_list"
           done
