@@ -13,6 +13,7 @@ use pipi::{
     controller::AppRoutes,
     db::{self, truncate_table},
     environment::Environment,
+    runtime::RuntimeRegistry,
     task::Tasks,
     Result,
 };
@@ -62,6 +63,12 @@ impl Hooks for App {
     fn register_tasks(tasks: &mut Tasks) {
         // tasks-inject (do not remove)
         tasks.register(tasks::user_create::UserCreate); 
+    }
+
+    #[allow(unused_variables)]
+    async fn register_runtime(reg: &mut RuntimeRegistry<'_>, _ctx: &AppContext) -> Result<()> {
+        // actors-inject (do not remove)
+        Ok(())
     }
     async fn truncate(ctx: &AppContext) -> Result<()> {
         truncate_table(&ctx.db, users::Entity).await?;

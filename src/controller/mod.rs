@@ -71,7 +71,6 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use colored::Colorize;
 pub use routes::Routes;
 use serde::Serialize;
 
@@ -181,27 +180,24 @@ impl IntoResponse for Error {
     /// Convert an `Error` into an HTTP response.
     #[allow(clippy::cognitive_complexity)]
     fn into_response(self) -> Response {
-        match &self {
-            Self::WithBacktrace {
-                inner,
-                backtrace: _,
-            } => {
-                tracing::error!(
-                error.msg = %inner,
-                error.details = ?inner,
-                "controller_error"
-                );
+        let error = match self {
+            Self::WithBacktrace { inner, backtrace } => {
+                // Diagnostics must not alter the inner error's HTTP response.
+                if let Err(err) = backtrace::print_backtrace(&backtrace) {
+                    tracing::warn!(error = %err, "failed to print controller backtrace");
+                }
+                return (*inner).into_response();
             }
-            err => {
-                tracing::error!(
-                error.msg = %err,
-                error.details = ?err,
-                "controller_error"
-                );
-            }
-        }
+            err => err,
+        };
 
-        let public_facing_error = match self {
+        tracing::error!(
+            error.msg = %error,
+            error.details = ?error,
+            "controller_error"
+        );
+
+        let public_facing_error = match error {
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
                 ErrorDetail::new("not_found", "Resource was not found"),
@@ -217,14 +213,6 @@ impl IntoResponse for Error {
                 )
             }
             Self::CustomError(status_code, data) => (status_code, data),
-            Self::WithBacktrace { inner, backtrace } => {
-                println!("\n{}", inner.to_string().red().underline());
-                backtrace::print_backtrace(&backtrace).unwrap();
-                (
-                    StatusCode::BAD_REQUEST,
-                    ErrorDetail::with_reason("Bad Request"),
-                )
-            }
             Self::BadRequest(err) => (
                 StatusCode::BAD_REQUEST,
                 ErrorDetail::new("Bad Request", &err),
@@ -241,6 +229,18 @@ impl IntoResponse for Error {
                     description: None,
                     errors: Some(serde_json::to_value(&errors.errors).unwrap_or_default()),
                 },
+            ),
+            Self::Overloaded(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorDetail::new("overloaded", "Service is temporarily overloaded"),
+            ),
+            Self::Timeout(_) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                ErrorDetail::new("timeout", "Request timed out"),
+            ),
+            Self::ServiceUnavailable(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorDetail::new("service_unavailable", "Service temporarily unavailable"),
             ),
             _ => (
                 StatusCode::INTERNAL_SERVER_ERROR,

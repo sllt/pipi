@@ -83,12 +83,15 @@ impl DBOption {
 )]
 pub enum BackgroundOption {
     #[default]
-    #[strum(to_string = "Async (in-process tokio async tasks)")]
+    #[strum(to_string = "Async (in-process supervised actor pool)")]
     #[serde(rename = "BackgroundAsync")]
     Async,
     #[strum(to_string = "Queue (standalone workers using Redis)")]
     #[serde(rename = "BackgroundQueue")]
     Queue,
+    #[strum(to_string = "DB Queue (standalone workers using selected DB)")]
+    #[serde(rename = "BackgroundDbQueue")]
+    DbQueue,
     #[strum(to_string = "Blocking (run tasks in foreground)")]
     #[serde(rename = "ForegroundBlocking")]
     Blocking,
@@ -103,6 +106,12 @@ impl BackgroundOption {
                  have a Redis/valkey instance to connect to)",
                 "workers".underline(),
                 "queue".yellow()
+            )),
+            Self::DbQueue => Some(format!(
+                "{}: You've selected `{}` for your background worker configuration (jobs will be \
+                 stored in your configured database)",
+                "workers".underline(),
+                "db-queue".yellow()
             )),
             Self::Blocking => Some(format!(
                 "{}: You've selected `{}` for your background worker configuration. Your workers \
@@ -119,6 +128,7 @@ impl BackgroundOption {
         match self {
             Self::Async => "Async",
             Self::Queue => "BackgroundQueue",
+            Self::DbQueue => "BackgroundDbQueue",
             Self::Blocking => "ForegroundBlocking",
         }
     }
@@ -280,6 +290,20 @@ where
     Ok(options.get(selection).cloned().unwrap_or_default())
 }
 
+/// Validates that the chosen wizard options form a coherent combination.
+///
+/// # Errors
+///
+/// Returns an error when `BackgroundOption::DbQueue` is selected without a database.
+pub fn validate_selections(selections: &Selections) -> crate::Result<()> {
+    if matches!(selections.background, BackgroundOption::DbQueue) && !selections.db.enable() {
+        return Err(Error::msg(
+            "`db-queue` background worker requires a database (`postgres` or `sqlite`)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// start wizard
 ///
 /// # Errors
@@ -289,11 +313,13 @@ pub fn start(args: &ArgsPlaceholder) -> crate::Result<Selections> {
     if let (Some(db), Some(bg), Some(assets)) =
         (args.db.clone(), args.bg.clone(), args.assets.clone())
     {
-        return Ok(Selections {
+        let selections = Selections {
             db,
             background: bg,
             asset: assets,
-        });
+        };
+        validate_selections(&selections)?;
+        return Ok(selections);
     }
 
     let template = select_option(
@@ -301,36 +327,52 @@ pub fn start(args: &ArgsPlaceholder) -> crate::Result<Selections> {
         &Template::iter().collect::<Vec<_>>(),
     )?;
 
-    match template {
-        Template::Lightweight => Ok(Selections {
+    let selections = match template {
+        Template::Lightweight => Selections {
             db: DBOption::None,
             background: BackgroundOption::Async,
             asset: AssetsOption::None,
-        }),
-        Template::RestApi => Ok(Selections {
-            db: select_db(args)?,
-            background: select_background(args, None)?,
-            asset: AssetsOption::None,
-        }),
-        Template::SaasServerSideRendering => Ok(Selections {
-            db: select_db(args)?,
-            background: select_background(args, None)?,
-            asset: AssetsOption::Serverside,
-        }),
-        Template::SaasClientSideRendering => Ok(Selections {
-            db: select_db(args)?,
-            background: select_background(args, None)?,
-            asset: AssetsOption::Clientside,
-        }),
+        },
+        Template::RestApi => {
+            let db = select_db(args)?;
+            let bg_filters = (!db.enable()).then(|| vec![BackgroundOption::DbQueue]);
+            Selections {
+                db,
+                background: select_background(args, bg_filters.as_ref())?,
+                asset: AssetsOption::None,
+            }
+        }
+        Template::SaasServerSideRendering => {
+            let db = select_db(args)?;
+            let bg_filters = (!db.enable()).then(|| vec![BackgroundOption::DbQueue]);
+            Selections {
+                db,
+                background: select_background(args, bg_filters.as_ref())?,
+                asset: AssetsOption::Serverside,
+            }
+        }
+        Template::SaasClientSideRendering => {
+            let db = select_db(args)?;
+            let bg_filters = (!db.enable()).then(|| vec![BackgroundOption::DbQueue]);
+            Selections {
+                db,
+                background: select_background(args, bg_filters.as_ref())?,
+                asset: AssetsOption::Clientside,
+            }
+        }
         Template::Advanced => {
             let db = select_db(args)?;
-            Ok(Selections {
+            let bg_filters = (!db.enable()).then(|| vec![BackgroundOption::DbQueue]);
+            Selections {
                 db,
-                background: select_background(args, None)?,
+                background: select_background(args, bg_filters.as_ref())?,
                 asset: select_asset(args)?,
-            })
+            }
         }
-    }
+    };
+
+    validate_selections(&selections)?;
+    Ok(selections)
 }
 
 /// Prompts the user to select a database option if none is provided in the
@@ -377,4 +419,26 @@ fn select_asset(args: &ArgsPlaceholder) -> crate::Result<AssetsOption> {
         )?
     };
     Ok(assetopt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_db_queue_without_database() {
+        let invalid = Selections {
+            db: DBOption::None,
+            background: BackgroundOption::DbQueue,
+            asset: AssetsOption::None,
+        };
+        assert!(validate_selections(&invalid).is_err());
+
+        let valid = Selections {
+            db: DBOption::Sqlite,
+            background: BackgroundOption::DbQueue,
+            asset: AssetsOption::None,
+        };
+        assert!(validate_selections(&valid).is_ok());
+    }
 }

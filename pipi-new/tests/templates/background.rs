@@ -78,7 +78,7 @@ fn test_config_file_workers(
                 "BackgroundAsync",
             );
         }
-        BackgroundOption::Queue => {
+        BackgroundOption::Queue | BackgroundOption::DbQueue => {
             assertion::yaml::assert_path_value_eq_string(
                 &content,
                 &["workers", "mode"],
@@ -117,7 +117,7 @@ fn test_config_file_workers_tests(
                 "ForegroundBlocking",
             );
         }
-        BackgroundOption::Queue => {
+        BackgroundOption::Queue | BackgroundOption::DbQueue => {
             assertion::yaml::assert_path_value_eq_string(
                 &content,
                 &["workers", "mode"],
@@ -184,4 +184,41 @@ fn test_tests_mod_rs(
         std::fs::read_to_string(generator.path("tests/mod.rs")).expect("could not open file");
 
     assertion::string::assert_line_regex(&content, "(?m)^mod workers;$");
+}
+
+#[rstest]
+fn test_config_file_db_queue(
+    #[values(
+        "config/development.yaml",
+        "config/test.yaml",
+        "config/production.yaml"
+    )]
+    config_file: &str,
+    #[values(
+        (pipi::wizard::DBOption::Postgres, "Postgres"),
+        (pipi::wizard::DBOption::Sqlite, "Sqlite"),
+    )]
+    db_case: (pipi::wizard::DBOption, &str),
+) {
+    let (db, expected_kind) = db_case;
+    let settings = settings::Settings {
+        package_name: "pipi-app-test".to_string(),
+        module_name: "pipi_app_test".to_string(),
+        db: db.into(),
+        background: BackgroundOption::DbQueue.into(),
+        ..Default::default()
+    };
+    let generator = TestGenerator::generate(settings);
+    let content = assertion::yaml::load(generator.path(config_file));
+
+    assertion::yaml::assert_path_is_object(&content, &["queue"]);
+    assertion::yaml::assert_path_value_eq_string(&content, &["queue", "kind"], expected_kind);
+    assertion::yaml::assert_path_value_eq_bool(&content, &["queue", "dangerously_flush"], false);
+    if config_file != "config/test.yaml" {
+        assertion::yaml::assert_path_value_eq_string(
+            &content,
+            &["workers", "mode"],
+            "BackgroundQueue",
+        );
+    }
 }

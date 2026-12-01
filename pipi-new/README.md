@@ -34,7 +34,7 @@ This will initiate a wizard that will guide you through the process of setting u
 Generated projects depend on the `pipi-rs` framework crate:
 
 ```toml
-pipi = { package = "pipi-rs", version = "0.1.1" }
+pipi = { package = "pipi-rs", version = "0.2.0" }
 ```
 
 For framework development, use `PIPI_DEV_MODE_PATH` to make generated projects point at your local checkout:

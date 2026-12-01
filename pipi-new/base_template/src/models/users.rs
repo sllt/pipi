@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use chrono::{offset::Local, Duration};
 use pipi::{auth::jwt, hash, prelude::*};
+use sea_orm::{prelude::DateTimeWithTimeZone, sea_query::Expr};
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use uuid::Uuid;
@@ -9,6 +10,20 @@ pub use super::_entities::users::{self, ActiveModel, Entity, Model};
 
 pub const MAGIC_LINK_LENGTH: i8 = 32;
 pub const MAGIC_LINK_EXPIRATION_MIN: i8 = 5;
+pub const RESET_TOKEN_EXPIRATION_MIN: i64 = 30;
+pub const EMAIL_VERIFICATION_EXPIRATION_HOURS: i64 = 24;
+pub const MIN_PASSWORD_LENGTH: usize = 8;
+pub const MAX_PASSWORD_LENGTH: usize = 128;
+
+fn validate_password(password: &str) -> ModelResult<()> {
+    let char_len = password.chars().count();
+    if !(MIN_PASSWORD_LENGTH..=MAX_PASSWORD_LENGTH).contains(&char_len) {
+        return Err(ModelError::msg(
+            "Password must be between 8 and 128 characters long.",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct LoginParams {
@@ -87,11 +102,11 @@ impl Model {
         user.ok_or_else(|| ModelError::EntityNotFound)
     }
 
-    /// finds a user by the provided verification token
+    /// finds a user by the provided verification token and verifies token expiration
     ///
     /// # Errors
     ///
-    /// When could not find user by the given token or DB query error
+    /// When could not find user by the given token, token expired, or DB query error
     pub async fn find_by_verification_token(
         db: &DatabaseConnection,
         token: &str,
@@ -104,7 +119,20 @@ impl Model {
             )
             .one(db)
             .await?;
-        user.ok_or_else(|| ModelError::EntityNotFound)
+        let user = user.ok_or_else(|| ModelError::EntityNotFound)?;
+        if let Some(sent_at) = user.email_verification_sent_at {
+            if sent_at + Duration::hours(EMAIL_VERIFICATION_EXPIRATION_HOURS) >= Local::now() {
+                Ok(user)
+            } else {
+                tracing::debug!(
+                    user_pid = user.pid.to_string(),
+                    "verification token expired for the user."
+                );
+                Err(ModelError::msg("verification token expired"))
+            }
+        } else {
+            Err(ModelError::msg("verification token expiration not exists"))
+        }
     }
 
     /// finds a user by the magic token and verify and token expiration
@@ -143,11 +171,11 @@ impl Model {
         }
     }
 
-    /// finds a user by the provided reset token
+    /// finds a user by the provided reset token and verifies token expiration
     ///
     /// # Errors
     ///
-    /// When could not find user by the given token or DB query error
+    /// When could not find user by the given token, token expired, or DB query error
     pub async fn find_by_reset_token(db: &DatabaseConnection, token: &str) -> ModelResult<Self> {
         let user = users::Entity::find()
             .filter(
@@ -157,7 +185,20 @@ impl Model {
             )
             .one(db)
             .await?;
-        user.ok_or_else(|| ModelError::EntityNotFound)
+        let user = user.ok_or_else(|| ModelError::EntityNotFound)?;
+        if let Some(sent_at) = user.reset_sent_at {
+            if sent_at + Duration::minutes(RESET_TOKEN_EXPIRATION_MIN) >= Local::now() {
+                Ok(user)
+            } else {
+                tracing::debug!(
+                    user_pid = user.pid.to_string(),
+                    "reset token expired for the user."
+                );
+                Err(ModelError::msg("reset token expired"))
+            }
+        } else {
+            Err(ModelError::msg("reset token expiration not exists"))
+        }
     }
 
     /// finds a user by the provided pid
@@ -196,13 +237,23 @@ impl Model {
     }
 
     /// Verifies whether the provided plain password matches the hashed password
-    ///
-    /// # Errors
-    ///
-    /// when could not verify password
     #[must_use]
     pub fn verify_password(&self, password: &str) -> bool {
         hash::verify_password(password, &self.password)
+    }
+
+    /// Asynchronously verifies whether the provided plain password matches the hashed password
+    /// through the bounded `"pipi/compute"` gate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the compute gate rejects or fails to verify the password.
+    pub async fn verify_password_async(
+        &self,
+        ctx: &AppContext,
+        password: &str,
+    ) -> pipi::Result<bool> {
+        hash::verify_password_async(ctx, password, &self.password).await
     }
 
     /// Asynchronously creates a user with a password and saves it to the
@@ -214,6 +265,31 @@ impl Model {
     pub async fn create_with_password(
         db: &DatabaseConnection,
         params: &RegisterParams,
+    ) -> ModelResult<Self> {
+        validate_password(&params.password)?;
+        let password_hash =
+            hash::hash_password(&params.password).map_err(|e| ModelError::Any(e.into()))?;
+        Self::insert_with_password_hash(db, params, password_hash).await
+    }
+
+    /// Asynchronously creates a user using the bounded `"pipi/compute"` password hashing gate.
+    ///
+    /// # Errors
+    ///
+    /// When password validation fails, compute gate rejects, or user cannot be saved into the DB.
+    pub async fn create_with_password_async(
+        ctx: &AppContext,
+        params: &RegisterParams,
+    ) -> pipi::Result<Self> {
+        validate_password(&params.password)?;
+        let password_hash = hash::hash_password_async(ctx, &params.password).await?;
+        Ok(Self::insert_with_password_hash(&ctx.db, params, password_hash).await?)
+    }
+
+    async fn insert_with_password_hash(
+        db: &DatabaseConnection,
+        params: &RegisterParams,
+        password_hash: String,
     ) -> ModelResult<Self> {
         let txn = db.begin().await?;
 
@@ -230,8 +306,6 @@ impl Model {
             return Err(ModelError::EntityAlreadyExists {});
         }
 
-        let password_hash =
-            hash::hash_password(&params.password).map_err(|e| ModelError::Any(e.into()))?;
         let user = users::ActiveModel {
             email: ActiveValue::set(params.email.clone()),
             password: ActiveValue::set(password_hash),
@@ -244,6 +318,87 @@ impl Model {
         txn.commit().await?;
 
         Ok(user)
+    }
+
+    /// Atomically consumes a valid reset token and updates the user's password via the bounded
+    /// `"pipi/compute"` gate.
+    ///
+    /// # Errors
+    ///
+    /// When password validation fails, token is invalid/expired/already consumed, or DB update fails.
+    pub async fn consume_reset_token_and_reset_password(
+        ctx: &AppContext,
+        token: &str,
+        password: &str,
+    ) -> pipi::Result<()> {
+        validate_password(password)?;
+        let user = Self::find_by_reset_token(&ctx.db, token).await?;
+        let password_hash = hash::hash_password_async(ctx, password).await?;
+        let now = DateTimeWithTimeZone::from(Local::now());
+
+        let res = users::Entity::update_many()
+            .col_expr(users::Column::Password, Expr::value(password_hash))
+            .col_expr(
+                users::Column::ResetToken,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(
+                users::Column::ResetSentAt,
+                Expr::value(Option::<DateTimeWithTimeZone>::None),
+            )
+            .col_expr(users::Column::UpdatedAt, Expr::value(now))
+            .filter(
+                model::query::condition()
+                    .eq(users::Column::Pid, user.pid)
+                    .eq(users::Column::ResetToken, token)
+                    .build(),
+            )
+            .exec(&ctx.db)
+            .await
+            .map_err(ModelError::from)?;
+
+        if res.rows_affected == 0 {
+            return Err(ModelError::EntityNotFound.into());
+        }
+
+        Ok(())
+    }
+
+    /// Atomically consumes a valid one-time magic link token and returns the updated user.
+    ///
+    /// # Errors
+    ///
+    /// When the token is invalid, expired, already consumed, or DB update fails.
+    pub async fn consume_magic_token(db: &DatabaseConnection, token: &str) -> ModelResult<Self> {
+        let user = Self::find_by_magic_token(db, token).await?;
+        let now = DateTimeWithTimeZone::from(Local::now());
+        let verified_at = user.email_verified_at.or(Some(now));
+
+        let res = users::Entity::update_many()
+            .col_expr(
+                users::Column::MagicLinkToken,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(
+                users::Column::MagicLinkExpiration,
+                Expr::value(Option::<DateTimeWithTimeZone>::None),
+            )
+            .col_expr(users::Column::EmailVerifiedAt, Expr::value(verified_at))
+            .col_expr(users::Column::UpdatedAt, Expr::value(now))
+            .filter(
+                model::query::condition()
+                    .eq(users::Column::Pid, user.pid)
+                    .eq(users::Column::MagicLinkToken, token)
+                    .build(),
+            )
+            .exec(db)
+            .await?;
+
+        if res.rows_affected == 0 {
+            return Err(ModelError::EntityNotFound);
+        }
+
+        Self::find_by_pid(db, &user.pid.to_string()).await
     }
 
     /// Creates a JWT
@@ -306,6 +461,7 @@ impl ActiveModel {
     /// when has DB query error
     pub async fn verified(mut self, db: &DatabaseConnection) -> ModelResult<Model> {
         self.email_verified_at = ActiveValue::set(Some(Local::now().into()));
+        self.email_verification_token = ActiveValue::Set(None);
         self.update(db).await.map_err(ModelError::from)
     }
 
@@ -323,6 +479,7 @@ impl ActiveModel {
         db: &DatabaseConnection,
         password: &str,
     ) -> ModelResult<Model> {
+        validate_password(password)?;
         self.password =
             ActiveValue::set(hash::hash_password(password).map_err(|e| ModelError::Any(e.into()))?);
         self.reset_token = ActiveValue::Set(None);

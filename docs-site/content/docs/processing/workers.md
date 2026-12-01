@@ -26,7 +26,7 @@ You enqueue and perform jobs without knowledge of the actual background queue im
 
 ## Async vs Queue
 
-When you generated a new app, you might have selected the default `async` configuration for workers. This means workers spin off jobs in Tokio's async pool, which gives you proper background processes in the same running server.
+When you generated a new app, you might have selected the default `async` configuration for workers. In `0.2.0+`, `BackgroundAsync` executes jobs inside the supervised bounded Taozi `AsyncJobPool` (`pipi/async_jobs`, configured via `runtime.async_jobs`) with overload backpressure (`Error::Overloaded` / `perform_later_wait`) and graceful drain on shutdown.
 
 You might want to configure jobs to run in a separate process backed by a queue, in order to distribute the load across servers.
 
@@ -49,11 +49,24 @@ queue:
   kind: Redis
   # Redis connection URI.
   uri: "{{ get_env(name="REDIS_URL", default="redis://127.0.0.1") }}"
-  # Dangerously flush all data.
+  # Keep false: legacy Redis queue bulk clearing is refused (0.2.0+).
   dangerously_flush: false
   # represents the number of tasks a worker can handle simultaneously.
   num_workers: 2
 ```
+
+**Redis safety change (`0.2.0+`):** legacy keys such as `queue:*`
+and `job:*` contain no application ownership boundary. `clear`,
+`clear_by_status`, and `clear_jobs_older_than` now return an error without
+deleting anything. `dangerously_flush: true` consequently fails startup; keep it
+false. A custom queue name or a status/age filter does not establish ownership.
+Enqueueing and consuming existing jobs keep their old key format.
+
+Use a dedicated Redis database or instance for each application's legacy queue;
+this does **not** re-enable bulk clear. Namespace-aware queue operations and
+explicit migration are tracked separately. Maintenance of old queue data must
+use an operator-verified inventory with producers and workers stopped, not
+guess ownership from a prefix or automatically flush a shared database.
 
 Or a Postgres based queue backend:
 

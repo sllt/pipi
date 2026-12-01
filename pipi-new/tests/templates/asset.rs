@@ -101,15 +101,15 @@ fn test_github_ci_yaml(
     let content =
         assertion::string::load(generator.path(".github").join("workflows").join("ci.yaml"));
 
-    let frontend_section = r"      - name: Setup node
+    let frontend_section = r#"      - name: Setup node
         uses: actions/setup-node@v4
         with:
-          node-version: ${{matrix.node-version}}
+          node-version: "20"
       - name: Build frontend
         run: npm install && npm run build
         working-directory: ./frontend
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2";
+        uses: Swatinem/rust-cache@v2"#;
 
     match asset {
         AssetsOption::Serverside | AssetsOption::None => {

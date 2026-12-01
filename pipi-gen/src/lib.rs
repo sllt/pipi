@@ -290,6 +290,13 @@ pub enum Component {
         /// Name of the thing to generate
         name: String,
     },
+    Actor {
+        /// Name of the actor to generate
+        name: String,
+
+        /// Generate a Tier B (`Pinned`, `!Send`) actor
+        pinned: bool,
+    },
     Mailer {
         /// Name of the thing to generate
         name: String,
@@ -362,6 +369,10 @@ pub fn generate(rrgen: &RRgen, component: Component, appinfo: &AppInfo) -> Resul
             let vars = json!({"name": name, "pkg_name": appinfo.app_name});
             render_template(rrgen, Path::new("worker"), &vars)?
         }
+        Component::Actor { name, pinned } => {
+            let vars = json!({"name": name, "pinned": pinned, "pkg_name": appinfo.app_name});
+            render_template(rrgen, Path::new("actor"), &vars)?
+        }
         Component::Mailer { name } => {
             let vars = json!({ "name": name });
             render_template(rrgen, Path::new("mailer"), &vars)?
@@ -406,9 +417,8 @@ fn render_template(rrgen: &RRgen, template: &Path, vars: &Value) -> Result<Gener
         let custom_template = Path::new(template::DEFAULT_LOCAL_TEMPLATE).join(template.path());
 
         if custom_template.exists() {
-            let content = fs::read_to_string(&custom_template).map_err(|err| {
+            let content = fs::read_to_string(&custom_template).inspect_err(|_| {
                 tracing::error!(custom_template = %custom_template.display(), "could not read custom template");
-                err
             })?;
             gen_result.push(rrgen.generate(&content, vars)?);
             local_templates.push(custom_template);
@@ -734,5 +744,62 @@ The following templates were sourced from the local templates:
 * template/task.t
 "
         );
+    }
+
+    #[test]
+    fn can_generate_shared_and_pinned_actors() {
+        let tree_fs = tree_fs::TreeBuilder::default()
+            .drop(true)
+            .add("src/lib.rs", "pub mod app;\n")
+            .add(
+                "src/app.rs",
+                "    async fn register_runtime(reg: &mut RuntimeRegistry<'_>, _ctx: &AppContext) -> Result<()> {\n        // actors-inject (do not remove)\n        Ok(())\n    }\n",
+            )
+            .create()
+            .expect("create temp project");
+
+        let rrgen = RRgen::with_working_dir(&tree_fs.root).add_template_engine(tera_ext::new());
+        let appinfo = AppInfo {
+            app_name: "demo".to_string(),
+        };
+
+        generate(
+            &rrgen,
+            Component::Actor {
+                name: "counter".to_string(),
+                pinned: false,
+            },
+            &appinfo,
+        )
+        .expect("generate shared actor");
+
+        generate(
+            &rrgen,
+            Component::Actor {
+                name: "order_book".to_string(),
+                pinned: true,
+            },
+            &appinfo,
+        )
+        .expect("generate pinned actor");
+
+        let lib_rs = fs::read_to_string(tree_fs.root.join("src/lib.rs")).unwrap();
+        assert!(lib_rs.contains("pub mod actors;"));
+
+        let actors_mod = fs::read_to_string(tree_fs.root.join("src/actors/mod.rs")).unwrap();
+        assert!(actors_mod.contains("pub mod counter;"));
+        assert!(actors_mod.contains("pub mod order_book;"));
+
+        let app_rs = fs::read_to_string(tree_fs.root.join("src/app.rs")).unwrap();
+        assert!(app_rs.contains("reg.spawn_service(\"counter\""));
+        assert!(!app_rs.contains("reg.spawn_service(\"order_book\""));
+
+        let shared_src = fs::read_to_string(tree_fs.root.join("src/actors/counter.rs")).unwrap();
+        assert!(shared_src.contains("pub struct CounterActor"));
+        assert!(shared_src.contains("const PATH: &'static str = \"pipi/app/counter\""));
+
+        let pinned_src = fs::read_to_string(tree_fs.root.join("src/actors/order_book.rs")).unwrap();
+        assert!(pinned_src.contains("pub struct OrderBookActor"));
+        assert!(pinned_src.contains("Rc<RefCell<Vec<String>>>"));
     }
 }

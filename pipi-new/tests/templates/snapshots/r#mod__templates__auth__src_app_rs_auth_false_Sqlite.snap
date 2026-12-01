@@ -12,6 +12,7 @@ use pipi::{
     config::Config,
     controller::AppRoutes,
     environment::Environment,
+    runtime::RuntimeRegistry,
     task::Tasks,
     Result,
 };
@@ -59,6 +60,12 @@ impl Hooks for App {
     #[allow(unused_variables)]
     fn register_tasks(tasks: &mut Tasks) {
         // tasks-inject (do not remove) 
+    }
+
+    #[allow(unused_variables)]
+    async fn register_runtime(reg: &mut RuntimeRegistry<'_>, _ctx: &AppContext) -> Result<()> {
+        // actors-inject (do not remove)
+        Ok(())
     }
     async fn truncate(_ctx: &AppContext) -> Result<()> {
         Ok(())

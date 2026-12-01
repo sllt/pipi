@@ -162,7 +162,7 @@ async fn can_login_without_verify() {
             }))
             .await;
 
-        assert_eq!(login_response.status_code(), 200, "Login request should succeed");
+        assert_eq!(login_response.status_code(), 401, "Unverified user login should be rejected");
 
         with_settings!({
             filters => cleanup_user_model()
@@ -320,6 +320,9 @@ async fn can_auth_with_magic_link() {
         let magic_link_response = request.get(&format!("/api/auth/magic-link/{magic_link_token}")).await;
         assert_eq!(magic_link_response.status_code(), 200, "Magic link authentication should succeed");
 
+        let replay_response = request.get(&format!("/api/auth/magic-link/{magic_link_token}")).await;
+        assert_eq!(replay_response.status_code(), 401, "Replaying consumed magic link token should be rejected");
+
         with_settings!({
             filters => cleanup_user_model()
         }, {
@@ -335,7 +338,7 @@ async fn can_auth_with_magic_link() {
 async fn can_reject_invalid_email() {
     configure_insta!();
     request::<App, _, _>(|request, _ctx| async move {
-        let invalid_email = "user1@temp-mail.com";
+        let invalid_email = "not-an-email";
         let payload = serde_json::json!({
             "email": invalid_email,
         });
@@ -344,6 +347,16 @@ async fn can_reject_invalid_email() {
             response.status_code(),
             400,
             "Expected request with invalid email '{invalid_email}' to be blocked, but it was allowed."
+        );
+
+        let custom_domain = serde_json::json!({
+            "email": "user1@custom-domain.io",
+        });
+        let allowed_response = request.post("/api/auth/magic-link").json(&custom_domain).await;
+        assert_eq!(
+            allowed_response.status_code(),
+            200,
+            "Custom domain email should not be blocked by hardcoded domain allowlist"
         );
     })
     .await;

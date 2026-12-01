@@ -13,12 +13,15 @@ use notify::{
 pub static DEFAULT_ASSET_FOLDER: &str = "assets";
 
 #[cfg(debug_assertions)]
+pub type TeraPostProcess = Box<dyn Fn(&mut tera::Tera) -> Result<()> + Send + Sync>;
+
+#[cfg(debug_assertions)]
 pub struct HotReloadingTeraEngine {
     pub engine: tera::Tera,
     pub view_path: PathBuf,
     pub file_watcher: Box<dyn notify::Watcher + Send + Sync>,
     pub dirty: bool,
-    pub post_process: Box<dyn Fn(&mut tera::Tera) -> Result<()> + Send + Sync>,
+    pub post_process: TeraPostProcess,
 }
 
 #[derive(Clone)]

@@ -35,6 +35,7 @@ pub mod errors;
 pub mod hash;
 pub mod logger;
 pub mod mailer;
+pub mod runtime;
 pub mod scheduler;
 pub mod task;
 #[cfg(feature = "testing")]
@@ -45,6 +46,15 @@ pub mod storage;
 #[cfg(feature = "testing")]
 pub mod tests_cfg;
 pub mod validation;
+pub use taozi;
+#[cfg(feature = "actor-cluster")]
+pub use taozi_cluster;
+#[cfg(feature = "actor-erlang")]
+pub use taozi_erlang;
+#[cfg(feature = "actor-etcd")]
+pub use taozi_etcd;
+#[cfg(feature = "actor-observer")]
+pub use taozi_observer;
 pub use validator;
 pub mod cargo_config;
 

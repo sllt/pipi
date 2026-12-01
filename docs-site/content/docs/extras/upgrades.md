@@ -33,6 +33,80 @@ These are the major ones:
 - [SeaORM](https://www.sea-ql.org/SeaORM), [CHANGELOG](https://github.com/SeaQL/sea-orm/blob/master/CHANGELOG.md)
 - [Axum](https://github.com/tokio-rs/axum), [CHANGELOG](https://github.com/tokio-rs/axum/blob/main/axum/CHANGELOG.md)
 
+## Pipi 0.1.1 to 0.2.0
+
+### Minimum Supported Rust Version (MSRV) & Taozi Microkernel
+
+Pipi `0.2.0` embeds `taozi = "0.1.0"` as its built-in stateful supervision microkernel (`src/runtime/`) and raises the workspace MSRV to **Rust 1.88** (while keeping `edition = "2021"`).
+
+- Every `AppContext` now includes `actors: taozi::ActorSystem` and `runtime: Arc<RuntimeKernel>`.
+- Implement `Hooks::register_runtime(&mut RuntimeRegistry<'_>, &AppContext)` to register supervised `Shared` or `Pinned (!Send)` actors, long-lived daemons (`Fatal` / `Restart` / `Degrade`), and programmatic cron jobs.
+- Add `taozi = { version = "0.1" }` to your application `Cargo.toml` if you define actors with `#[derive(Actor)]` and `#[messages]`.
+- Optional `runtime:` YAML configuration controls `pinned_shards`, `deadlock_check`, `http_drain_timeout_ms`, `shutdown_timeout_ms`, `async_jobs`, and `compute` bounds.
+- Use `hash::hash_password_async(&ctx, password)` and `hash::verify_password_async(&ctx, password, hash)` to offload Argon2 work to the bounded `"pipi/compute"` gate without blocking Tokio worker threads.
+- `Config::Display` (`cargo pipi doctor --config`) and the HTTP request logger now redact secrets, URI passwords, and sensitive path/query tokens by default.
+
+### Queue submission now reports missing providers
+
+`BackgroundWorker::perform_later` still returns `Result<()>`. In
+`BackgroundQueue` mode, a missing provider or an explicit `Queue::None` now
+returns `Error::QueueProviderMissing` instead of success. Creating the queue
+provider also rejects `BackgroundQueue` without a `queue` configuration.
+Applications may therefore fail during startup where they previously accepted
+work that was never queued.
+
+For persistent work, configure a supported queue and enable its Cargo feature.
+If persistence is not intended, explicitly select `BackgroundAsync` or
+`ForegroundBlocking`; those modes still work without a queue. Check callers that
+discard the result of `perform_later`, including mail delivery paths. Propagate
+the error or handle it explicitly rather than reporting successful submission.
+No database migration or worker trait signature change is required by this fix.
+
+### Backtraces preserve HTTP responses
+
+Enabling `RUST_BACKTRACE` or `logger.pretty_backtrace` no longer turns wrapped
+errors into HTTP 400. The wrapped error determines both the status and public
+JSON body, including nested wrappers, validation errors and JSON rejections.
+Backtrace printing failures are logged instead of panicking while constructing
+the response. Clients that worked around the old 400 behavior should use the
+underlying error's status instead.
+
+These framework changes do not automatically rewrite existing generated
+applications. Newly generated `0.2.0` starters harden `src/models/users.rs` and
+`src/controllers/auth.rs` (enforcing `email_verified_at` on login, verification
+and reset token expiration, atomic single-use reset and magic-link token
+consumption, `8..=128` password length bounds, and `ComputeGate` async Argon2
+hashing); existing applications should port those controller/model updates
+manually.
+
+### Redis bulk clearing now refuses ambiguous ownership
+
+Legacy Redis cache `clear()` and queue `clear()`, `clear_by_status()` and
+`clear_jobs_older_than()` now return an error **without deleting keys**. Previously
+the first two could flush the entire selected database; queue status/age filters
+also scanned globally shared prefixes. These prefixes cannot establish which
+application owns the data, so a narrower-looking wildcard is not a safe fix.
+
+Set Redis queue `dangerously_flush: false` in existing configurations before
+upgrading; `true` now fails startup instead of deleting data. Remove automatic
+bulk-clear assumptions from maintenance and test setup. Use disposable Redis
+instances for tests and explicitly verified maintenance procedures for existing
+data. Other queue backends are unchanged. A dedicated Redis database isolates
+legacy queues but does not bypass the refusal.
+
+Existing Redis config structs, queue key formats and cache reads/writes retain
+their signatures and behavior. No automatic migration occurs, and existing
+queued work can still be consumed. Multiple legacy queue applications in the
+same database are **not** made safe by this patch: full queue namespaces and
+migration are deferred to the next compatible API-design stage.
+
+Caches may opt into the additive `cache::drivers::redis::new_namespaced` or
+`Redis::from_namespaced` constructors; see the Cache guide's namespace section
+for a hook example, reserved-prefix rules, concurrency limits and rollback.
+Ordinary YAML cache initialization remains legacy/unprefixed in this patch.
+Switching to a fresh namespace creates a cold cache; do not assume the old raw
+keys will be found or that upgrading the crate rewrites an application's hook.
+
 ## Upgrade from 0.15.x to 0.16.x
 
 ### Use `AppContext` instead of `Config` in `init_logger` in the `Hooks` trait

@@ -44,7 +44,7 @@ async fn can_create_with_password() {
 
     let params = RegisterParams {
         email: "test@framework.com".to_string(),
-        password: "1234".to_string(),
+        password: "12341234".to_string(),
         name: "framework".to_string(),
     };
 
@@ -68,7 +68,7 @@ async fn handle_create_with_password_with_duplicate() {
         &boot.app_context.db,
         &RegisterParams {
             email: "user1@example.com".to_string(),
-            password: "1234".to_string(),
+            password: "12341234".to_string(),
             name: "framework".to_string(),
         },
     )
@@ -292,5 +292,50 @@ async fn magic_link() {
     assert!(
         actual_expiration <= should_expired_at,
         "Magic link expiration exceeds expected maximum expiration time"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn rejects_short_password_and_expired_tokens() {
+    let boot = boot_test::<App>().await.expect("Failed to boot test application");
+    seed::<App>(&boot.app_context).await.expect("Failed to seed database");
+
+    let short_pw = Model::create_with_password_async(
+        &boot.app_context,
+        &RegisterParams {
+            email: "short@example.com".to_string(),
+            password: "123".to_string(),
+            name: "short".to_string(),
+        },
+    )
+    .await;
+    assert!(short_pw.is_err(), "Short password must be rejected");
+
+    let user = Model::find_by_pid(&boot.app_context.db, "11111111-1111-1111-1111-111111111111")
+        .await
+        .expect("Failed to find user");
+    let mut am = user.into_active_model();
+    am.reset_token = ActiveValue::Set(Some("expired-reset".to_string()));
+    am.reset_sent_at = ActiveValue::Set(Some(
+        (Local::now() - Duration::minutes(users::RESET_TOKEN_EXPIRATION_MIN + 5)).into(),
+    ));
+    am.email_verification_token = ActiveValue::Set(Some("expired-verify".to_string()));
+    am.email_verification_sent_at = ActiveValue::Set(Some(
+        (Local::now() - Duration::hours(users::EMAIL_VERIFICATION_EXPIRATION_HOURS + 1)).into(),
+    ));
+    am.update(&boot.app_context.db).await.expect("update expired tokens");
+
+    assert!(
+        Model::find_by_reset_token(&boot.app_context.db, "expired-reset")
+            .await
+            .is_err(),
+        "Expired reset token must be rejected"
+    );
+    assert!(
+        Model::find_by_verification_token(&boot.app_context.db, "expired-verify")
+            .await
+            .is_err(),
+        "Expired verification token must be rejected"
     );
 }

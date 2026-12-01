@@ -269,6 +269,10 @@ where
     .unwrap();
 
     callback(server, boot.app_context.clone()).await;
+    boot.app_context
+        .runtime
+        .shutdown_standalone(&boot.app_context)
+        .await;
 }
 
 /// Executes a test server request using the provided callback and the default boot process.

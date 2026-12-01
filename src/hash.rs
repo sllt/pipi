@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{app::AppContext, Error, Result};
 use argon2::{
     password_hash::{rand_core::OsRng, SaltString},
     Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version,
@@ -55,6 +55,36 @@ pub fn verify_password(pass: &str, hashed_password: &str) -> bool {
         return false;
     };
     arg2.verify_password(pass.as_bytes(), &hash).is_ok()
+}
+
+/// Hashes a plain text password asynchronously through the bounded `"pipi/compute"` gate.
+///
+/// Enforces configured concurrency, pending queue, and password byte length bounds without
+/// blocking Tokio worker threads.
+///
+/// # Errors
+///
+/// Returns [`Error::BadRequest`] when `pass` exceeds the configured max byte length,
+/// [`Error::Overloaded`] when the compute gate queue is full, or [`Error::Hash`] on failure.
+pub async fn hash_password_async(ctx: &AppContext, pass: &str) -> Result<String> {
+    ctx.runtime.compute().hash_password(pass).await
+}
+
+/// Verifies a plain text password asynchronously through the bounded `"pipi/compute"` gate.
+///
+/// # Errors
+///
+/// Returns [`Error::BadRequest`] when `pass` exceeds the configured max byte length or
+/// [`Error::Overloaded`] when the compute gate queue is full.
+pub async fn verify_password_async(
+    ctx: &AppContext,
+    pass: &str,
+    hashed_password: &str,
+) -> Result<bool> {
+    ctx.runtime
+        .compute()
+        .verify_password(pass, hashed_password)
+        .await
 }
 
 /// Generates a random alphanumeric string of the specified length.

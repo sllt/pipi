@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     wizard::{self, AssetsOption, BackgroundOption, DBOption},
-    PIPI_VERSION, OS,
+    OS, PIPI_VERSION,
 };
 
 /// Represents general application settings.

@@ -7,17 +7,8 @@ use crate::{
     views::auth::{CurrentResponse, LoginResponse},
 };
 use pipi::prelude::*;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
-
-pub static EMAIL_DOMAIN_RE: OnceLock<Regex> = OnceLock::new();
-
-fn get_allow_email_domain_re() -> &'static Regex {
-    EMAIL_DOMAIN_RE.get_or_init(|| {
-        Regex::new(r"@example\.com$|@gmail\.com$").expect("Failed to compile regex")
-    })
-}
+use validator::ValidateEmail;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ForgotParams {
@@ -47,10 +38,13 @@ async fn register(
     State(ctx): State<AppContext>,
     Json(params): Json<RegisterParams>,
 ) -> Result<Response> {
-    let res = users::Model::create_with_password(&ctx.db, &params).await;
+    let res = users::Model::create_with_password_async(&ctx, &params).await;
 
     let user = match res {
         Ok(user) => user,
+        Err(err @ (Error::Overloaded(_) | Error::ServiceUnavailable(_) | Error::Timeout(_))) => {
+            return Err(err);
+        }
         Err(err) => {
             tracing::info!(
                 message = err.to_string(),
@@ -118,18 +112,24 @@ async fn forgot(
 /// reset user password by the given parameters
 #[debug_handler]
 async fn reset(State(ctx): State<AppContext>, Json(params): Json<ResetParams>) -> Result<Response> {
-    let Ok(user) = users::Model::find_by_reset_token(&ctx.db, &params.token).await else {
-        // we don't want to expose our users email. if the email is invalid we still
-        // returning success to the caller
-        tracing::info!("reset token not found");
-
-        return format::json(());
-    };
-    user.into_active_model()
-        .reset_password(&ctx.db, &params.password)
-        .await?;
-
-    format::json(())
+    match users::Model::consume_reset_token_and_reset_password(
+        &ctx,
+        &params.token,
+        &params.password,
+    )
+    .await
+    {
+        Ok(()) => format::json(()),
+        Err(err @ (Error::Overloaded(_) | Error::ServiceUnavailable(_) | Error::Timeout(_))) => {
+            Err(err)
+        }
+        Err(err) => {
+            // we don't want to expose our users email. if the token is invalid/expired we still
+            // return success to the caller
+            tracing::info!(error = %err, "reset password skipped");
+            format::json(())
+        }
+    }
 }
 
 /// Creates a user login and returns a token
@@ -143,10 +143,14 @@ async fn login(State(ctx): State<AppContext>, Json(params): Json<LoginParams>) -
         return unauthorized("Invalid credentials!");
     };
 
-    let valid = user.verify_password(&params.password);
+    let valid = user.verify_password_async(&ctx, &params.password).await?;
 
     if !valid {
         return unauthorized("unauthorized!");
+    }
+
+    if user.email_verified_at.is_none() {
+        return unauthorized("unverified email");
     }
 
     let jwt_secret = ctx.config.get_jwt_config()?;
@@ -182,12 +186,8 @@ async fn magic_link(
     State(ctx): State<AppContext>,
     Json(params): Json<MagicLinkParams>,
 ) -> Result<Response> {
-    let email_regex = get_allow_email_domain_re();
-    if !email_regex.is_match(&params.email) {
-        tracing::debug!(
-            email = params.email,
-            "The provided email is invalid or does not match the allowed domains"
-        );
+    if !params.email.validate_email() {
+        tracing::debug!(email = params.email, "The provided email is invalid");
         return bad_request("invalid request");
     }
 
@@ -209,13 +209,11 @@ async fn magic_link_verify(
     Path(token): Path<String>,
     State(ctx): State<AppContext>,
 ) -> Result<Response> {
-    let Ok(user) = users::Model::find_by_magic_token(&ctx.db, &token).await else {
+    let Ok(user) = users::Model::consume_magic_token(&ctx.db, &token).await else {
         // we don't want to expose our users email. if the email is invalid we still
         // returning success to the caller
         return unauthorized("unauthorized!");
     };
-
-    let user = user.into_active_model().clear_magic_link(&ctx.db).await?;
 
     let jwt_secret = ctx.config.get_jwt_config()?;
 

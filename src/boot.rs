@@ -10,8 +10,8 @@ use std::{
 use axum::Router;
 #[cfg(feature = "with-db")]
 use sea_orm_migration::MigratorTrait;
-use tokio::{select, signal, task::JoinHandle};
-use tracing::{debug, error, info, warn};
+use tokio::signal;
+use tracing::{debug, info, warn};
 
 #[cfg(feature = "with-db")]
 use crate::db;
@@ -74,26 +74,20 @@ pub struct ServeParams {
 
 /// Runs the application based on the provided `BootResult`.
 ///
-/// This function is responsible for starting the application, including the
-/// server and/or workers.
+/// Orchestrates all [`StartMode`] variants through [`crate::runtime::RuntimeKernel`], enforcing:
+/// - Startup rollback if queue/cron/server startup fails;
+/// - Unified 3-step shutdown (`Quiescing` -> `Draining` -> `TreeStopping` reverse teardown);
+/// - Consistent [`Hooks::on_shutdown`] invocation across all modes (including `WorkerOnly`);
+/// - Propagation of fatal daemon or supervisor errors as an `Err`.
 ///
 /// # Errors
 ///
-/// When could not initialize the application.
+/// Returns an error if queue/scheduler/server startup fails or a fatal runtime fault occurs.
 pub async fn start<H: Hooks>(
     boot: BootResult,
     server_config: ServeParams,
     no_banner: bool,
 ) -> Result<()> {
-    if boot.run_scheduler {
-        let scheduler = scheduler::<H>(&boot.app_context, None, None, None)?;
-        tokio::spawn(async move {
-            if let Err(err) = scheduler.run().await {
-                error!(err = err.to_string(), "error while running scheduler");
-            }
-        });
-    }
-
     if !no_banner {
         print_banner(&boot, &server_config);
     }
@@ -101,75 +95,84 @@ pub async fn start<H: Hooks>(
     let BootResult {
         router,
         worker,
-        run_scheduler: _,
+        run_scheduler: should_run_scheduler,
         app_context,
     } = boot;
 
-    match (router, worker) {
-        (Some(router), None) => {
-            H::serve(router, &app_context, &server_config).await?;
-        }
-        (Some(router), Some(tags)) => {
-            let handle = if app_context.config.workers.mode == WorkerMode::BackgroundQueue {
-                Some(start_queue_worker(&app_context, tags)?)
-            } else {
-                None
+    app_context.runtime.set_coordinator_managed(true);
+
+    // Attach `"pipi/queue"` (child 3) when queue worker mode is active.
+    if let Some(tags) = worker {
+        if app_context.config.workers.mode == WorkerMode::BackgroundQueue {
+            let Some(queue) = app_context.queue_provider.clone() else {
+                app_context.runtime.shutdown_standalone(&app_context).await;
+                return Err(Error::QueueProviderMissing);
             };
-
-            H::serve(router, &app_context, &server_config).await?;
-
-            if let Some(handle) = handle {
-                shutdown_and_await_queue_worker(&app_context, handle).await?;
+            if let Err(err) = app_context
+                .runtime
+                .start_queue_supervisor(queue, tags)
+                .await
+            {
+                app_context.runtime.shutdown_standalone(&app_context).await;
+                return Err(err);
             }
         }
-        (None, Some(tags)) => {
-            let handle = if app_context.config.workers.mode == WorkerMode::BackgroundQueue {
-                Some(start_queue_worker(&app_context, tags)?)
-            } else {
-                None
-            };
+    }
 
-            shutdown_signal().await;
-
-            if let Some(handle) = handle {
-                shutdown_and_await_queue_worker(&app_context, handle).await?;
+    // Attach `"pipi/cron"` (child 4) when scheduler mode is enabled or programmatic crons exist.
+    if should_run_scheduler || app_context.runtime.has_programmatic_crons() {
+        let config_sched = if should_run_scheduler {
+            match scheduler::<H>(&app_context, None, None, None) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    app_context.runtime.shutdown_standalone(&app_context).await;
+                    return Err(err);
+                }
             }
+        } else {
+            None
+        };
+        if let Err(err) = app_context
+            .runtime
+            .start_cron_supervisor(config_sched.as_ref())
+            .await
+        {
+            app_context.runtime.shutdown_standalone(&app_context).await;
+            return Err(err);
         }
-        _ => {}
+    }
+
+    let run_result = if let Some(router) = router {
+        H::serve(router, &app_context, &server_config).await
+    } else {
+        app_context.runtime.wait_for_shutdown_trigger().await;
+        app_context.runtime.begin_quiesce();
+        Ok(())
+    };
+
+    // Always complete Phase 2 (`Draining`) + Phase 3 (`TreeStopping` + `H::on_shutdown` +
+    // `ActorSystem::shutdown`) across every StartMode, including bind/serve failures.
+    app_context
+        .runtime
+        .complete_shutdown::<H>(&app_context)
+        .await?;
+
+    run_result?;
+
+    if let Some(fatal_msg) = app_context.runtime.fatal_fault() {
+        return Err(Error::Worker(fatal_msg));
     }
     Ok(())
 }
 
-fn start_queue_worker(app_context: &AppContext, tags: Vec<String>) -> Result<JoinHandle<()>> {
-    debug!("note: worker is run in-process (tokio spawn)");
+/// Lists all registered tasks without requiring a live [`AppContext`].
+pub(crate) fn list_tasks<H: Hooks>() {
+    let mut tasks = Tasks::default();
+    H::register_tasks(&mut tasks);
 
-    if let Some(queue) = &app_context.queue_provider {
-        let cloned_queue = queue.clone();
-        let handle = tokio::spawn(async move {
-            if let Err(err) = cloned_queue.run(tags).await {
-                error!(err = err.to_string(), "error while running worker");
-            }
-        });
-        return Ok(handle);
+    for item in &tasks.list() {
+        println!("{:<30}[{}]", item.name, item.detail);
     }
-
-    Err(Error::QueueProviderMissing)
-}
-
-async fn shutdown_and_await_queue_worker(
-    app_context: &AppContext,
-    handle: JoinHandle<()>,
-) -> Result<(), Error> {
-    if let Some(queue) = &app_context.queue_provider {
-        queue.shutdown()?;
-    }
-
-    println!("press ctrl-c again to force quit");
-    select! {
-        _ = handle => {}
-        () = shutdown_signal() => {}
-    }
-    Ok(())
 }
 
 /// Run task
@@ -198,9 +201,10 @@ pub async fn run_task<H: Hooks>(
     Ok(())
 }
 
-/// Initializes a new scheduler instance based on the provided configuration and context.
-fn scheduler<H: Hooks>(
-    app_context: &AppContext,
+/// Initializes a new scheduler instance based on the provided configuration and environment.
+pub(crate) fn scheduler_from_config<H: Hooks>(
+    environment: &Environment,
+    app_config: &Config,
     config: Option<&PathBuf>,
     name: Option<String>,
     tag: Option<String>,
@@ -213,10 +217,10 @@ fn scheduler<H: Hooks>(
     );
 
     let scheduler = match config_path {
-        Some(path) => Scheduler::from_config::<H>(path, &app_context.environment)?,
+        Some(path) => Scheduler::from_config::<H>(path, environment)?,
         None => {
-            if let Some(config) = &app_context.config.scheduler {
-                Scheduler::new::<H>(config, &app_context.environment)?
+            if let Some(config) = &app_config.scheduler {
+                Scheduler::new::<H>(config, environment)?
             } else {
                 return Err(Error::Scheduler(scheduler::Error::Empty));
             }
@@ -224,6 +228,44 @@ fn scheduler<H: Hooks>(
     };
 
     Ok(scheduler.by_spec(&scheduler::Spec { name, tag }))
+}
+
+/// Initializes a new scheduler instance based on the provided configuration and context.
+fn scheduler<H: Hooks>(
+    app_context: &AppContext,
+    config: Option<&PathBuf>,
+    name: Option<String>,
+    tag: Option<String>,
+) -> Result<Scheduler> {
+    scheduler_from_config::<H>(
+        &app_context.environment,
+        &app_context.config,
+        config,
+        name,
+        tag,
+    )
+}
+
+/// Runs the scheduler using only the loaded [`Environment`] and [`Config`], without opening DB or
+/// queue connections or creating a redundant [`AppContext`] runtime.
+pub(crate) async fn run_scheduler_with_config<H: Hooks>(
+    environment: &Environment,
+    app_config: &Config,
+    config: Option<&PathBuf>,
+    name: Option<String>,
+    tag: Option<String>,
+    list: bool,
+) -> Result<()> {
+    let task_span = tracing::span!(tracing::Level::DEBUG, "scheduler_jobs");
+    let _guard = task_span.enter();
+
+    let scheduler = scheduler_from_config::<H>(environment, app_config, config, name, tag)?;
+    if list {
+        println!("{scheduler}");
+        Ok(())
+    } else {
+        Ok(scheduler.run().await?)
+    }
 }
 
 /// Runs the scheduler with the given configuration and context. in case if list
@@ -246,16 +288,15 @@ pub async fn run_scheduler<H: Hooks>(
     tag: Option<String>,
     list: bool,
 ) -> Result<()> {
-    let task_span = tracing::span!(tracing::Level::DEBUG, "scheduler_jobs");
-    let _guard = task_span.enter();
-
-    let scheduler = scheduler::<H>(app_context, config, name, tag)?;
-    if list {
-        println!("{scheduler}");
-        Ok(())
-    } else {
-        Ok(scheduler.run().await?)
-    }
+    run_scheduler_with_config::<H>(
+        &app_context.environment,
+        &app_context.config,
+        config,
+        name,
+        tag,
+        list,
+    )
+    .await
 }
 
 /// Represents commands for handling database-related operations.
@@ -374,6 +415,10 @@ pub async fn create_context<H: Hooks>(
     };
 
     let queue_provider = bgworker::create_queue_provider(&config).await?;
+    let (actors, runtime) =
+        crate::runtime::RuntimeKernel::bootstrap(H::app_name(), environment, &config.runtime)
+            .await?;
+
     let ctx = AppContext {
         environment: environment.clone(),
         #[cfg(feature = "with-db")]
@@ -384,9 +429,34 @@ pub async fn create_context<H: Hooks>(
         config,
         mailer,
         shared_store: Arc::new(crate::app::SharedStore::default()),
+        actors,
+        runtime,
     };
 
     H::after_context(ctx).await
+}
+
+#[cfg(feature = "with-db")]
+/// Converges database/queue state and boots the application using an existing [`AppContext`].
+///
+/// Rolls back the runtime kernel cleanly if convergence or app startup fails.
+pub(crate) async fn boot_with_context<H: Hooks, M: MigratorTrait>(
+    mode: StartMode,
+    app_context: AppContext,
+) -> Result<BootResult> {
+    if let Err(err) = db::converge::<H, M>(&app_context, &app_context.config.database).await {
+        app_context.runtime.shutdown_standalone(&app_context).await;
+        return Err(err);
+    }
+
+    if let (Some(queue), Some(config)) = (&app_context.queue_provider, &app_context.config.queue) {
+        if let Err(err) = bgworker::converge(queue, config).await {
+            app_context.runtime.shutdown_standalone(&app_context).await;
+            return Err(err);
+        }
+    }
+
+    run_app::<H>(&mode, app_context).await
 }
 
 #[cfg(feature = "with-db")]
@@ -401,10 +471,20 @@ pub async fn create_app<H: Hooks, M: MigratorTrait>(
     config: Config,
 ) -> Result<BootResult> {
     let app_context = create_context::<H>(environment, config).await?;
-    db::converge::<H, M>(&app_context, &app_context.config.database).await?;
+    boot_with_context::<H, M>(mode, app_context).await
+}
 
+#[cfg(not(feature = "with-db"))]
+/// Converges queue state and boots the application using an existing [`AppContext`].
+pub(crate) async fn boot_with_context<H: Hooks>(
+    mode: StartMode,
+    app_context: AppContext,
+) -> Result<BootResult> {
     if let (Some(queue), Some(config)) = (&app_context.queue_provider, &app_context.config.queue) {
-        bgworker::converge(queue, config).await?;
+        if let Err(err) = bgworker::converge(queue, config).await {
+            app_context.runtime.shutdown_standalone(&app_context).await;
+            return Err(err);
+        }
     }
 
     run_app::<H>(&mode, app_context).await
@@ -417,21 +497,46 @@ pub async fn create_app<H: Hooks>(
     config: Config,
 ) -> Result<BootResult> {
     let app_context = create_context::<H>(environment, config).await?;
-
-    if let (Some(queue), Some(config)) = (&app_context.queue_provider, &app_context.config.queue) {
-        bgworker::converge(queue, config).await?;
-    }
-
-    run_app::<H>(&mode, app_context).await
+    boot_with_context::<H>(mode, app_context).await
 }
 
-/// Run the application with the  given mode
+/// Run the application with the given mode, rolling back started runtime actors/daemons
+/// cleanly if any initialization step fails.
+///
 /// # Errors
 ///
 /// When could not create the application
 pub async fn run_app<H: Hooks>(mode: &StartMode, app_context: AppContext) -> Result<BootResult> {
-    H::before_run(&app_context).await?;
-    let initializers = H::initializers(&app_context).await?;
+    app_context
+        .runtime
+        .set_phase(crate::runtime::LifecyclePhase::Starting);
+
+    let boot_res = run_app_inner::<H>(mode, &app_context).await;
+    match boot_res {
+        Ok((router, worker, run_scheduler)) => {
+            app_context
+                .runtime
+                .set_phase(crate::runtime::LifecyclePhase::Ready);
+            Ok(BootResult {
+                app_context,
+                router,
+                worker,
+                run_scheduler,
+            })
+        }
+        Err(err) => {
+            app_context.runtime.shutdown_standalone(&app_context).await;
+            Err(err)
+        }
+    }
+}
+
+async fn run_app_inner<H: Hooks>(
+    mode: &StartMode,
+    app_context: &AppContext,
+) -> Result<(Option<Router>, Option<Vec<String>>, bool)> {
+    H::before_run(app_context).await?;
+    let initializers = H::initializers(app_context).await?;
 
     info!(
         initializers = ?initializers.iter().map(|init| init.name()).collect::<Vec<_>>().join(","),
@@ -439,47 +544,31 @@ pub async fn run_app<H: Hooks>(mode: &StartMode, app_context: AppContext) -> Res
     );
 
     for initializer in &initializers {
-        initializer.before_run(&app_context).await?;
+        initializer.before_run(app_context).await?;
     }
+
+    let mut reg = crate::runtime::RuntimeRegistry::new(app_context);
+    H::register_runtime(&mut reg, app_context).await?;
+    reg.wait_all_ready().await?;
 
     match mode {
         StartMode::ServerOnly => {
-            let router = setup_routes::<H>(&app_context, &initializers).await?;
-            Ok(BootResult {
-                app_context,
-                router: Some(router),
-                worker: None,
-                run_scheduler: false,
-            })
+            let router = setup_routes::<H>(app_context, &initializers).await?;
+            Ok((Some(router), None, false))
         }
         StartMode::ServerAndWorker => {
-            register_workers::<H>(&app_context).await?;
-            let router = setup_routes::<H>(&app_context, &initializers).await?;
-            Ok(BootResult {
-                app_context,
-                router: Some(router),
-                worker: Some(vec![]),
-                run_scheduler: false,
-            })
+            register_workers::<H>(app_context).await?;
+            let router = setup_routes::<H>(app_context, &initializers).await?;
+            Ok((Some(router), Some(vec![]), false))
         }
         StartMode::All => {
-            register_workers::<H>(&app_context).await?;
-            let router = setup_routes::<H>(&app_context, &initializers).await?;
-            Ok(BootResult {
-                app_context,
-                router: Some(router),
-                worker: Some(vec![]),
-                run_scheduler: true,
-            })
+            register_workers::<H>(app_context).await?;
+            let router = setup_routes::<H>(app_context, &initializers).await?;
+            Ok((Some(router), Some(vec![]), true))
         }
         StartMode::WorkerOnly { tags } => {
-            register_workers::<H>(&app_context).await?;
-            Ok(BootResult {
-                app_context,
-                router: None,
-                worker: Some(tags.clone()),
-                run_scheduler: false,
-            })
+            register_workers::<H>(app_context).await?;
+            Ok((None, Some(tags.clone()), false))
         }
     }
 }

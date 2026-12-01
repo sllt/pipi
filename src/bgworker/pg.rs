@@ -177,7 +177,19 @@ impl JobRegistry {
                                 }
                             }
                         } else {
-                            error!(job_name = %job.name, "No handler registered for job");
+                            let err = crate::Error::string(&format!(
+                                "no handler registered for job `{}`",
+                                job.name
+                            ));
+                            error!(job_id = %job.id, job_name = %job.name, "No handler registered for job");
+                            if let Err(fail_err) = fail_job(&pool, &job.id, &err).await {
+                                error!(
+                                    error = %fail_err,
+                                    job_id = %job.id,
+                                    job_name = %job.name,
+                                    "Failed to mark unregistered job as failed"
+                                );
+                            }
                         }
                     } else {
                         // Use tokio::select! to wait for interval or cancellation
@@ -233,7 +245,7 @@ pub async fn initialize_database(pool: &PgPool) -> Result<()> {
     sqlx::raw_sql(&format!(
         r"
             CREATE TABLE IF NOT EXISTS pg_pipi_queue (
-                id VARCHAR NOT NULL,
+                id VARCHAR NOT NULL PRIMARY KEY,
                 name VARCHAR NOT NULL,
                 task_data JSONB NOT NULL,
                 status VARCHAR NOT NULL DEFAULT '{}',
@@ -243,6 +255,7 @@ pub async fn initialize_database(pool: &PgPool) -> Result<()> {
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 tags JSONB
             );
+            CREATE INDEX IF NOT EXISTS idx_pg_queue_status_run_at ON pg_pipi_queue(status, run_at);
             ",
         JobStatus::Queued
     ))
@@ -1085,7 +1098,7 @@ mod tests {
              ('job2', 'Test Job 2', '{}', 'processing', NOW(),NOW(), NOW() - INTERVAL '5 minutes'),
              ('job3', 'Test Job 3', '{}', 'completed', NOW(),NOW(),NOW() - INTERVAL '5 minutes'),
              ('job4', 'Test Job 4', '{}', 'queued', NOW(),NOW(), NOW()),
-             ('job4', 'Test Job 5', '{}', 'processing', NOW(), NOW(), NOW())"
+             ('job5', 'Test Job 5', '{}', 'processing', NOW(), NOW(), NOW())"
         )
         .execute(&pool)
         .await

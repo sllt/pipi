@@ -16,6 +16,7 @@ use pipi::{
     db::{self, truncate_table},
     {%- endif %}
     environment::Environment,
+    runtime::RuntimeRegistry,
     task::Tasks,
     Result,
 };
@@ -96,6 +97,12 @@ impl Hooks for App {
         {%- if settings.auth %}
         tasks.register(tasks::user_create::UserCreate);
         {%- endif %} 
+    }
+
+    #[allow(unused_variables)]
+    async fn register_runtime(reg: &mut RuntimeRegistry<'_>, _ctx: &AppContext) -> Result<()> {
+        // actors-inject (do not remove)
+        Ok(())
     }
 
     {%- if settings.db %}

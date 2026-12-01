@@ -72,12 +72,15 @@ mod tests {
     use super::*;
     use crate::tests_cfg;
 
-    #[allow(dependency_on_unit_never_type_fallback)]
     #[tokio::test]
     async fn panic_enabled() {
+        async fn panicking_handler() -> &'static str {
+            panic!("panic")
+        }
+
         let middleware = CatchPanic { enable: true };
 
-        let app = Router::new().route("/", get(|| async { panic!("panic") }));
+        let app = Router::new().route("/", get(panicking_handler));
         let app = middleware
             .apply(app)
             .expect("apply middleware")

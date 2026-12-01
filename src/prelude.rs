@@ -44,6 +44,10 @@ pub use crate::{
     errors::Error,
     mailer,
     mailer::Mailer,
+    runtime::{
+        ActorHandle, CronJobOptions, DaemonContext, DaemonPolicy, NamedActor, OverlapPolicy,
+        RuntimeRegistry, SupervisionMode,
+    },
     task::{self, Task, TaskInfo},
     validation::{self, Validatable, ValidatorTrait},
     Result,

@@ -1,0 +1,154 @@
+name: Core regressions
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  # Used for the initial remote regression run; not a declared MSRV.
+  RUST_TOOLCHAIN: 1.95.0
+
+jobs:
+  source-baseline:
+    name: Source and version prerequisites
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check required sources and version references
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import tomllib
+
+          required = [
+              "build/embedded_assets.rs",
+              "pipi-new/setup.rhai",
+              "pipi-new/base_template/config/production.yaml.t",
+              "pipi-new/base_template/.cargo/config.toml.t",
+              "pipi-new/base_template/.github/workflows/ci.yaml.t",
+          ]
+          missing = [name for name in required if not pathlib.Path(name).is_file()]
+          if missing:
+              raise SystemExit("Missing required source/template files: " + ", ".join(missing))
+          manifests = [tomllib.loads(pathlib.Path(name).read_text()) for name in
+                       ["Cargo.toml", "pipi-gen/Cargo.toml", "pipi-new/Cargo.toml"]]
+          versions = {manifest["package"]["version"] for manifest in manifests}
+          match = re.search(r'pub const PIPI_VERSION: &str = "([^"]+)";',
+                            pathlib.Path("pipi-new/src/lib.rs").read_text())
+          if not match or versions != {match.group(1)}:
+              raise SystemExit("Framework, generator, CLI and PIPI_VERSION must agree")
+          if manifests[0]["dependencies"]["pipi-gen"]["version"] != match.group(1):
+              raise SystemExit("The pipi-gen dependency version is stale")
+          PY
+
+  framework:
+    name: Framework regressions and embedded assets
+    needs: source-baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Record toolchain
+        run: rustc --version --verbose
+      - name: Check formatting across both workspaces
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path pipi-new/Cargo.toml --all -- --check
+      - name: Run targeted framework regressions
+        # These test targets use in-memory SQLite and in-process HTTP, not Docker.
+        run: cargo test -p pipi-rs --test taozi_kernel --test queue_submission --test error_responses
+      - name: Run build-script regressions
+        run: cargo test -p pipi-rs --test mod 'build_scripts::'
+      - name: Check embedded-assets feature
+        run: cargo check -p pipi-rs --features embedded_assets --lib
+      - name: Check framework package contains embedded-assets source
+        shell: bash
+        run: |
+          package_list=$(mktemp)
+          trap 'rm -f "$package_list"' EXIT
+          cargo package --list > "$package_list"
+          rg --fixed-strings --line-regexp 'build/embedded_assets.rs' "$package_list"
+
+  redis-boundaries:
+    name: Redis ownership and clearing regressions
+    needs: source-baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare disposable Redis test image
+        run: docker pull redis:7-alpine
+      - name: Run Redis clearing boundary regressions
+        # Every test uses its own testcontainers instance, never a shared Redis URL.
+        run: >-
+          cargo test -p pipi-rs --features cache_redis
+          --test redis_clear_boundaries -- --test-threads=2
+      - name: Run existing Redis queue and cache unit tests
+        run: >-
+          cargo test -p pipi-rs --features cache_redis --lib
+          redis::tests -- --test-threads=2
+      - name: Check each Redis feature without default features
+        run: |
+          cargo check -p pipi-rs --no-default-features --features cache_redis --lib
+          cargo check -p pipi-rs --no-default-features --features bg_redis --lib
+
+  cli-templates:
+    name: Independent CLI and template tests
+    needs: source-baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: pipi-new
+    env:
+      PIPI_DEV_MODE_PATH: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pipi-new -> target
+      - name: Run CLI library tests
+        run: cargo test --lib
+      - name: Run template tests without nested application builds
+        # Full wizard/generated-app builds are tracked separately in PIPI-008.
+        run: cargo test --test mod 'templates::'
+      - name: Check CLI package contains required template resources
+        shell: bash
+        run: |
+          package_list=$(mktemp)
+          trap 'rm -f "$package_list"' EXIT
+          cargo package --list > "$package_list"
+          for source in \
+            setup.rhai \
+            base_template/config/production.yaml.t \
+            base_template/assets/i18n/_shared.ftl \
+            base_template/.cargo/config.toml.t \
+            base_template/.github/workflows/ci.yaml.t; do
+            rg --fixed-strings --line-regexp "$source" "$package_list"
+          done

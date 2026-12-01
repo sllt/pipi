@@ -13,13 +13,13 @@ Mapping {
     "connect_timeout": Mapping {
         Mapping {
             "get_env(name=\"DB_CONNECT_TIMEOUT\"": Null,
-            "default=\"500\")": Null,
+            "default=\"5000\")": Null,
         }: Null,
     },
     "idle_timeout": Mapping {
         Mapping {
             "get_env(name=\"DB_IDLE_TIMEOUT\"": Null,
-            "default=\"500\")": Null,
+            "default=\"300000\")": Null,
         }: Null,
     },
     "min_connections": Mapping {
@@ -31,7 +31,7 @@ Mapping {
     "max_connections": Mapping {
         Mapping {
             "get_env(name=\"DB_MAX_CONNECTIONS\"": Null,
-            "default=\"1\")": Null,
+            "default=\"5\")": Null,
         }: Null,
     },
     "auto_migrate": Bool(true),

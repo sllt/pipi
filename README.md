@@ -70,7 +70,7 @@ The crate is named `pipi-cli`, but it installs the `pipi` command. Generated
 apps use the `pipi-rs` framework crate:
 
 ```toml
-pipi = { package = "pipi-rs", version = "0.1.1" }
+pipi = { package = "pipi-rs", version = "0.2.0" }
 ```
 
 When developing the framework and a generated app together, point new projects

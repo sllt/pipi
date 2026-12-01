@@ -93,7 +93,8 @@ impl Queue {
     ///
     /// # Errors
     ///
-    /// This function will return an error if fails
+    /// Returns [`Error::QueueProviderMissing`] when no provider is configured,
+    /// or the provider's error if the job cannot be enqueued.
     #[allow(unused_variables)]
     pub async fn enqueue<A: Serialize + Send + Sync>(
         &self,
@@ -105,9 +106,7 @@ impl Queue {
         tracing::debug!(worker = class, queue = ?queue, tags = ?tags, "Enqueuing background job");
         match self {
             #[cfg(feature = "bg_redis")]
-            Self::Redis(pool, _, _, _) => {
-                redis::enqueue(pool, class, queue, args, tags).await?;
-            }
+            Self::Redis(pool, _, _, _) => redis::enqueue(pool, class, queue, args, tags).await,
             #[cfg(feature = "bg_pg")]
             Self::Postgres(pool, _, _, _) => {
                 pg::enqueue(
@@ -120,6 +119,7 @@ impl Queue {
                 )
                 .await
                 .map_err(Box::from)?;
+                Ok(())
             }
             #[cfg(feature = "bg_sqlt")]
             Self::Sqlite(pool, _, _, _) => {
@@ -133,10 +133,10 @@ impl Queue {
                 )
                 .await
                 .map_err(Box::from)?;
+                Ok(())
             }
-            _ => {}
+            Self::None => Err(Error::QueueProviderMissing),
         }
-        Ok(())
     }
 
     /// Register a worker
@@ -181,31 +181,46 @@ impl Queue {
     /// This function will return an error if fails
     #[allow(unused_variables)]
     pub async fn run(&self, tags: Vec<String>) -> Result<()> {
+        match self {
+            #[cfg(feature = "bg_redis")]
+            Self::Redis(_, _, _, token) => self.run_with_token(&tags, &token.clone()).await,
+            #[cfg(feature = "bg_pg")]
+            Self::Postgres(_, _, _, token) => self.run_with_token(&tags, &token.clone()).await,
+            #[cfg(feature = "bg_sqlt")]
+            Self::Sqlite(_, _, _, token) => self.run_with_token(&tags, &token.clone()).await,
+            _ => {
+                tracing::error!(
+                    "No queue provider is configured: compile with at least one queue provider feature"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Runs the worker loop using an explicit cancellation token so supervised restarts can
+    /// mint fresh per-generation child tokens.
+    #[allow(unused_variables)]
+    pub(crate) async fn run_with_token(
+        &self,
+        tags: &[String],
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
         tracing::info!("Starting background job processing");
         match self {
             #[cfg(feature = "bg_redis")]
-            Self::Redis(pool, registry, run_opts, token) => {
-                let handles = registry
-                    .lock()
-                    .await
-                    .run(pool, run_opts, &token.clone(), &tags);
-                Self::process_worker_handles(handles).await?;
+            Self::Redis(pool, registry, run_opts, _) => {
+                let handles = registry.lock().await.run(pool, run_opts, cancel, tags);
+                Self::process_worker_handles(handles, cancel).await?;
             }
             #[cfg(feature = "bg_pg")]
-            Self::Postgres(pool, registry, run_opts, token) => {
-                let handles = registry
-                    .lock()
-                    .await
-                    .run(pool, run_opts, &token.clone(), &tags);
-                Self::process_worker_handles(handles).await?;
+            Self::Postgres(pool, registry, run_opts, _) => {
+                let handles = registry.lock().await.run(pool, run_opts, cancel, tags);
+                Self::process_worker_handles(handles, cancel).await?;
             }
             #[cfg(feature = "bg_sqlt")]
-            Self::Sqlite(pool, registry, run_opts, token) => {
-                let handles = registry
-                    .lock()
-                    .await
-                    .run(pool, run_opts, &token.clone(), &tags);
-                Self::process_worker_handles(handles).await?;
+            Self::Sqlite(pool, registry, run_opts, _) => {
+                let handles = registry.lock().await.run(pool, run_opts, cancel, tags);
+                Self::process_worker_handles(handles, cancel).await?;
             }
             _ => {
                 tracing::error!(
@@ -216,14 +231,19 @@ impl Queue {
         Ok(())
     }
 
-    /// Process worker task handles and handle any errors
+    /// Process worker task handles and handle any errors without unwinding panics out of
+    /// supervised runtime tasks.
     ///
     /// # Errors
-    /// This function will return an error if a worker task fails to join
+    /// This function will return an error if any worker task panicked or failed to join.
     #[allow(dead_code)]
-    async fn process_worker_handles(handles: Vec<tokio::task::JoinHandle<()>>) -> Result<()> {
+    async fn process_worker_handles(
+        handles: Vec<tokio::task::JoinHandle<()>>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
         let handle_count = handles.len();
         tracing::debug!(worker_count = handle_count, "Processing worker handles");
+        let mut first_error: Option<crate::Error> = None;
 
         for (index, handle) in handles.into_iter().enumerate() {
             if let Err(e) = handle.await {
@@ -234,12 +254,23 @@ impl Queue {
                     );
                 } else if e.is_panic() {
                     tracing::error!(worker_index = index, "Worker task panicked");
-                    std::panic::resume_unwind(e.into_panic());
+                    cancel.cancel();
+                    if first_error.is_none() {
+                        first_error = Some(crate::Error::Worker(format!(
+                            "Worker task {index} panicked"
+                        )));
+                    }
                 } else {
                     tracing::error!(worker_index = index, error = ?e, "Worker task failed to join");
-                    return Err(crate::Error::Worker(format!("Worker join error: {e}")));
+                    cancel.cancel();
+                    if first_error.is_none() {
+                        first_error = Some(crate::Error::Worker(format!("Worker join error: {e}")));
+                    }
                 }
             }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
         tracing::info!(
             worker_count = handle_count,
@@ -612,37 +643,66 @@ pub trait BackgroundWorker<A: Send + Sync + serde::Serialize + 'static>: Send + 
         let name = type_name.split("::").last().unwrap_or(type_name);
         name.to_upper_camel_case()
     }
+    /// Submit work using the configured worker mode.
+    ///
+    /// # Errors
+    /// Returns [`Error::QueueProviderMissing`] if queue mode has no provider,
+    /// or an error from enqueueing or foreground execution.
     async fn perform_later(ctx: &AppContext, args: A) -> crate::Result<()>
     where
         Self: Sized,
     {
         match &ctx.config.workers.mode {
             WorkerMode::BackgroundQueue => {
-                if let Some(p) = &ctx.queue_provider {
-                    let tags = Self::tags();
-                    let tags_option = if tags.is_empty() { None } else { Some(tags) };
-                    p.enqueue(Self::class_name(), Self::queue(), args, tags_option)
-                        .await?;
-                } else {
-                    tracing::error!(
-                        "perform_later: background queue is selected, but queue was not populated \
-                         in context"
-                    );
-                }
+                let provider = ctx
+                    .queue_provider
+                    .as_ref()
+                    .ok_or(Error::QueueProviderMissing)?;
+                let tags = Self::tags();
+                let tags_option = if tags.is_empty() { None } else { Some(tags) };
+                provider
+                    .enqueue(Self::class_name(), Self::queue(), args, tags_option)
+                    .await?;
             }
             WorkerMode::ForegroundBlocking => {
                 Self::build(ctx).perform(args).await?;
             }
             WorkerMode::BackgroundAsync => {
                 let dx = ctx.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = Self::build(&dx).perform(args).await {
-                        tracing::error!(err = err.to_string(), "worker failed to perform job");
-                    }
-                });
+                ctx.runtime
+                    .async_jobs()
+                    .submit(Self::class_name(), async move {
+                        Self::build(&dx).perform(args).await
+                    })?;
             }
         }
         Ok(())
+    }
+
+    /// Enqueues the job similarly to [`Self::perform_later`], but in [`WorkerMode::BackgroundAsync`]
+    /// awaits bounded mailbox capacity up to `timeout` before returning [`Error::Overloaded`].
+    async fn perform_later_wait(
+        ctx: &AppContext,
+        args: A,
+        timeout: std::time::Duration,
+    ) -> crate::Result<()>
+    where
+        Self: Sized,
+    {
+        match &ctx.config.workers.mode {
+            WorkerMode::BackgroundAsync => {
+                let dx = ctx.clone();
+                ctx.runtime
+                    .async_jobs()
+                    .submit_wait(
+                        Self::class_name(),
+                        async move { Self::build(&dx).perform(args).await },
+                        timeout,
+                    )
+                    .await
+            }
+            _ => Self::perform_later(ctx, args).await,
+        }
     }
 
     async fn perform(&self, args: A) -> crate::Result<()>;
@@ -697,7 +757,8 @@ pub async fn converge(queue: &Queue, config: &QueueConfig) -> Result<()> {
 ///
 /// # Errors
 ///
-/// This function will return an error if fails to build
+/// Returns [`Error::QueueProviderMissing`] if queue mode has no queue
+/// configuration, or an error if its provider cannot be created.
 #[allow(clippy::missing_panics_doc)]
 pub async fn create_queue_provider(config: &Config) -> Result<Option<Arc<Queue>>> {
     if config.workers.mode == config::WorkerMode::BackgroundQueue {
@@ -726,8 +787,7 @@ pub async fn create_queue_provider(config: &Config) -> Result<Option<Arc<Queue>>
                 )),
             }
         } else {
-            // tracing::warn!("Worker mode is BackgroundQueue but no queue configuration is present");
-            Ok(None)
+            Err(Error::QueueProviderMissing)
         }
     } else {
         // tracing::debug!("Worker mode is not BackgroundQueue, skipping queue provider creation");

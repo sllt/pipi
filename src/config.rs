@@ -73,6 +73,125 @@ pub struct Config {
     pub settings: Option<serde_json::Value>,
 
     pub scheduler: Option<scheduler::Config>,
+
+    /// Taozi actor runtime, supervision, bounded async pool, and compute gate settings.
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
+}
+
+/// Configuration for the built-in Taozi stateful supervision microkernel.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RuntimeConfig {
+    /// Optional explicit Taozi node name. Defaults to a sanitized version of `Hooks::app_name()`.
+    pub node_name: Option<String>,
+    /// Number of Tier A (`Shared`) hot worker tasks and timer shards.
+    /// Defaults to `1` in `Environment::Test`, or `available_parallelism()` otherwise.
+    pub worker_threads: Option<usize>,
+    /// Number of Tier B (`Pinned`) `!Send` CPU-pinned OS thread shards (default: `0`).
+    #[serde(default)]
+    pub pinned_shards: usize,
+    /// Enable per-turn hot-path latency timing in Taozi diagnostics (default: `false`).
+    #[serde(default)]
+    pub diagnostics_timing: bool,
+    /// Check Taozi deadlock cycles on `/_health` (default: `true`).
+    #[serde(default = "default_runtime_true")]
+    pub deadlock_check: bool,
+    /// Total graceful shutdown deadline in milliseconds (default: `15_000`).
+    #[serde(default = "default_shutdown_timeout_ms")]
+    pub shutdown_timeout_ms: u64,
+    /// Maximum HTTP in-flight request drain window in milliseconds (default: `5_000`).
+    #[serde(default = "default_http_drain_timeout_ms")]
+    pub http_drain_timeout_ms: u64,
+    /// Bounded in-process `WorkerMode::BackgroundAsync` worker pool configuration.
+    #[serde(default)]
+    pub async_jobs: AsyncJobsConfig,
+    /// Bounded Argon2 / CPU compute gate configuration.
+    #[serde(default)]
+    pub compute: ComputeGateConfig,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            node_name: None,
+            worker_threads: None,
+            pinned_shards: 0,
+            diagnostics_timing: false,
+            deadlock_check: true,
+            shutdown_timeout_ms: default_shutdown_timeout_ms(),
+            http_drain_timeout_ms: default_http_drain_timeout_ms(),
+            async_jobs: AsyncJobsConfig::default(),
+            compute: ComputeGateConfig::default(),
+        }
+    }
+}
+
+/// Configuration for the bounded in-process `BackgroundAsync` worker pool.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AsyncJobsConfig {
+    /// Number of supervised `AsyncJobWorkerActor` slots.
+    /// Defaults to `1` in `Environment::Test`, or `available_parallelism()` otherwise.
+    pub concurrency: Option<usize>,
+    /// Bounded mailbox capacity per worker slot (default: `256`).
+    #[serde(default = "default_async_jobs_mailbox_capacity")]
+    pub mailbox_capacity: usize,
+}
+
+impl Default for AsyncJobsConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: None,
+            mailbox_capacity: default_async_jobs_mailbox_capacity(),
+        }
+    }
+}
+
+/// Configuration for the bounded Argon2 / CPU compute gate (`pipi/compute`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ComputeGateConfig {
+    /// Maximum concurrent blocking Argon2 tasks on Tokio's blocking pool.
+    /// Defaults to `1` in `Environment::Test`, or `(available_parallelism() / 2).max(1)` otherwise.
+    pub max_concurrency: Option<usize>,
+    /// Bounded pending queue capacity before fast-rejecting with `Error::Overloaded` (default: `128`).
+    #[serde(default = "default_compute_max_pending")]
+    pub max_pending: usize,
+    /// Maximum accepted password length in bytes before fast-rejecting with `Error::BadRequest` (default: `1024`).
+    #[serde(default = "default_compute_max_password_bytes")]
+    pub max_password_bytes: usize,
+}
+
+impl Default for ComputeGateConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrency: None,
+            max_pending: default_compute_max_pending(),
+            max_password_bytes: default_compute_max_password_bytes(),
+        }
+    }
+}
+
+fn default_runtime_true() -> bool {
+    true
+}
+
+fn default_shutdown_timeout_ms() -> u64 {
+    15_000
+}
+
+fn default_http_drain_timeout_ms() -> u64 {
+    5_000
+}
+
+fn default_async_jobs_mailbox_capacity() -> usize {
+    256
+}
+
+fn default_compute_max_pending() -> usize {
+    128
+}
+
+fn default_compute_max_password_bytes() -> usize {
+    1024
 }
 
 /// Logger configuration
@@ -268,6 +387,9 @@ fn cache_in_mem_max_capacity() -> u64 {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RedisCacheConfig {
+    /// Connection for the legacy, unprefixed cache driver. Its clear operation
+    /// is refused; opt into `cache::drivers::redis::new_namespaced` in a hook
+    /// when sharing Redis or requiring scoped clearing.
     pub uri: String,
     /// Sets the maximum number of connections managed by the pool.
     pub max_size: u32,
@@ -287,6 +409,8 @@ pub enum QueueConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RedisQueueConfig {
     pub uri: String,
+    /// Keep false: legacy Redis keys have no application ownership namespace,
+    /// so enabling startup clearing now returns an error without deleting data.
     #[serde(default)]
     pub dangerously_flush: bool,
 
@@ -657,11 +781,153 @@ impl Config {
                 Ok,
             )
     }
+
+    /// Serializes the configuration to YAML with secrets and URI passwords redacted.
+    #[must_use]
+    pub fn to_redacted_yaml(&self) -> String {
+        match serde_json::to_value(self) {
+            Ok(mut value) => {
+                redact_config_value(&mut value);
+                serde_yaml::to_string(&value).unwrap_or_default()
+            }
+            Err(_) => String::new(),
+        }
+    }
+}
+
+const REDACTED_VALUE: &str = "[REDACTED]";
+const SENSITIVE_CONFIG_KEYS: &[&str] = &[
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "private_key",
+    "access_key",
+    "token",
+];
+
+fn is_sensitive_config_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SENSITIVE_CONFIG_KEYS.iter().any(|kw| lower.contains(kw))
+}
+
+fn redact_uri_password(input: &str) -> Option<String> {
+    let scheme_pos = input.find("://")?;
+    let after_scheme = &input[scheme_pos + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let at_pos = authority.rfind('@')?;
+    let userinfo = &authority[..at_pos];
+    let colon_pos = userinfo.find(':')?;
+
+    let prefix_end = scheme_pos + 3 + colon_pos + 1;
+    let password_end = scheme_pos + 3 + at_pos;
+    if prefix_end == password_end {
+        return None;
+    }
+
+    let mut redacted = String::with_capacity(input.len());
+    redacted.push_str(&input[..prefix_end]);
+    redacted.push_str(REDACTED_VALUE);
+    redacted.push_str(&input[password_end..]);
+    Some(redacted)
+}
+
+fn redact_config_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if is_sensitive_config_key(key) {
+                    if let serde_json::Value::String(s) = val {
+                        if !s.is_empty() {
+                            *s = REDACTED_VALUE.to_string();
+                        }
+                        continue;
+                    }
+                }
+                redact_config_value(val);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_config_value(item);
+            }
+        }
+        serde_json::Value::String(s) => {
+            if let Some(redacted) = redact_uri_password(s) {
+                *s = redacted;
+            }
+        }
+        _ => {}
+    }
 }
 
 impl std::fmt::Display for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let content = serde_yaml::to_string(self).unwrap_or_default();
-        write!(f, "{content}")
+        write!(f, "{}", self.to_redacted_yaml())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::tests_cfg;
+
+    #[test]
+    fn display_redacts_secrets_and_uri_passwords() {
+        let mut cfg = tests_cfg::config::test_config();
+        #[cfg(feature = "with-db")]
+        {
+            cfg.database.uri =
+                "postgres://dbuser:super-secret-db-pass@localhost:5432/mydb".to_string();
+        }
+        cfg.auth = Some(Auth {
+            jwt: Some(JWT {
+                location: None,
+                secret: "top-secret-jwt-key".to_string(),
+                expiration: 3600,
+            }),
+        });
+        cfg.queue = Some(QueueConfig::Redis(RedisQueueConfig {
+            uri: "redis://default:redis-secret-pw@127.0.0.1:6379/0".to_string(),
+            dangerously_flush: false,
+            queues: None,
+            num_workers: 2,
+        }));
+        cfg.mailer = Some(Mailer {
+            stub: false,
+            smtp: Some(SmtpMailer {
+                enable: true,
+                host: "smtp.example.com".to_string(),
+                port: 587,
+                secure: true,
+                auth: Some(MailerAuth {
+                    user: "mailer-user".to_string(),
+                    password: "smtp-secret-password".to_string(),
+                }),
+                hello_name: None,
+            }),
+        });
+        let mut initializers = BTreeMap::new();
+        initializers.insert(
+            "oauth2".to_string(),
+            json!({ "client_secret": "oauth-secret-xyz", "client_id": "public-id" }),
+        );
+        cfg.initializers = Some(initializers);
+
+        let rendered = format!("{cfg}");
+        assert!(!rendered.contains("top-secret-jwt-key"));
+        assert!(!rendered.contains("super-secret-db-pass"));
+        assert!(!rendered.contains("redis-secret-pw"));
+        assert!(!rendered.contains("smtp-secret-password"));
+        assert!(!rendered.contains("oauth-secret-xyz"));
+        assert!(rendered.contains("public-id"));
+        assert!(rendered.contains("3600"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }

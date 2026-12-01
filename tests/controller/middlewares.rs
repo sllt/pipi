@@ -38,10 +38,7 @@ async fn panic(#[case] enable: bool) {
 
     if enable {
         let res = res.expect("valid response");
-        assert_debug_snapshot!(
-            format!("panic"),
-            (res.status().to_string(), res.text().await)
-        );
+        assert_debug_snapshot!("panic", (res.status().to_string(), res.text().await));
     } else {
         assert!(res.is_err());
     }
@@ -322,13 +319,12 @@ async fn secure_headers(
 
     let mut ctx: AppContext = tests_cfg::app::get_app_context().await;
 
-    ctx.config.server.middlewares.secure_headers = Some(
-        pipi::controller::middleware::secure_headers::SecureHeader {
+    ctx.config.server.middlewares.secure_headers =
+        Some(pipi::controller::middleware::secure_headers::SecureHeader {
             enable: true,
             preset: preset.clone().unwrap_or_else(|| "github".to_string()),
             overrides: overrides.clone(),
-        },
-    );
+        });
 
     let port = get_available_port().await;
     let handle = infra_cfg::server::start_from_ctx(ctx, Some(port)).await;

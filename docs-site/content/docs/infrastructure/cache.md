@@ -66,6 +66,57 @@ cache:
 
 If no cache configuration is provided, the `Null` cache will be used by default.
 
+### Redis namespaces and clearing (next patch, unreleased)
+
+The YAML configuration above retains the old, **unprefixed** key format for
+compatibility. Its `clear()` now returns an error without deleting data: raw
+keys cannot distinguish cache data from jobs or another application. Existing
+`get`, `insert`, `contains_key`, expiry and exact-key `remove` behavior is unchanged.
+
+To opt into scoped keys, replace the cache in your application's existing
+`Hooks::after_context` implementation (merge this with any existing hook logic):
+
+```rust
+async fn after_context(mut ctx: pipi::app::AppContext) -> pipi::Result<pipi::app::AppContext> {
+    if let pipi::config::CacheConfig::Redis(config) = &ctx.config.cache {
+        let namespace = format!("{}:{}", Self::app_name(), ctx.environment);
+        let cache = pipi::cache::drivers::redis::new_namespaced(config, &namespace).await?;
+        ctx.cache = std::sync::Arc::new(cache);
+    }
+    Ok(ctx)
+}
+```
+
+Keep `cache_redis` enabled. Use a stable application identifier unique to the
+deployment, plus the environment; override the example namespace if two
+independent applications use the same `app_name()`. The namespace must not be
+empty. Existing custom connection pools can use
+`Redis::from_namespaced(pool, namespace)` instead.
+
+The encoded key is `pipi:cache:v1:<namespace byte length>:<namespace>:<logical key>`.
+Length framing separates nested names, and glob characters in namespaces are
+treated literally when clearing. Selecting a namespace explicitly reserves that
+whole encoded prefix: choose an unused prefix, or one already owned by this
+cache. Namespaces are not access-control boundaries against other Redis clients.
+
+Scoped clearing uses [SCAN](https://redis.io/docs/latest/commands/scan/) and
+[UNLINK](https://redis.io/docs/latest/commands/unlink/) (Redis 4+), not `FLUSHDB`
+or `KEYS`. Deletion batches are capped at 256 keys; SCAN's COUNT is only a hint,
+not a hard reply-size limit. Clearing is **not atomic**: concurrent writes may
+or may not survive. Stop writers first if an empty namespace is required.
+Failures can leave partial progress and are returned to the caller, not hidden;
+retry after correcting the failure. This driver does not implement a
+Redis Cluster-wide scan.
+
+There is no automatic legacy read fallback or migration. Prefer rebuilding
+disposable caches in a fresh namespace; retain old data until the rollback
+window ends. For data that cannot be regenerated, stop writers, verify exact
+key ownership, copy values with their remaining TTLs, validate, then switch all
+instances together. If ownership is ambiguous, stop rather than infer it from
+key names. Rollback requires stopping scoped writers and switching readers back;
+the untouched legacy cache may be stale and must be invalidated explicitly if
+needed. Do not downgrade to an old implementation just to restore `FLUSHDB`.
+
 ## Using the Cache
 
 All items are cached as serialized values with string keys.

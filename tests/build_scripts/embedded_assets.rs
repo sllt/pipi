@@ -4,6 +4,7 @@ use std::path::Path; // For creating regex filters
 
 // Import only the essential functions from build/embedded_assets.rs
 // Use a module declaration with the `#[path]` attribute to specify the file path
+#[allow(clippy::module_inception)]
 #[path = "../../build/embedded_assets.rs"]
 mod embedded_assets;
 

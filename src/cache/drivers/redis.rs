@@ -15,7 +15,10 @@ use super::CacheDriver;
 use crate::cache::{CacheError, CacheResult};
 use crate::config::RedisCacheConfig;
 
-/// Creates a new instance of the Redis cache driver with a default configuration.
+/// Creates a legacy Redis cache driver that preserves unprefixed keys.
+///
+/// Bulk clearing is refused because these keys have no ownership boundary.
+/// Use [`new_namespaced`] for an explicitly scoped cache.
 ///
 /// # Returns
 ///
@@ -25,30 +28,104 @@ use crate::config::RedisCacheConfig;
 ///
 /// Returns a `CacheError` if there is an error connecting to Redis.
 pub async fn new(config: &RedisCacheConfig) -> CacheResult<crate::cache::Cache> {
+    Ok(crate::cache::Cache::new(Redis::from(
+        create_pool(config).await?,
+    )))
+}
+
+/// Creates a cache scoped to an explicit application/environment namespace.
+///
+/// Choose a stable, unique namespace such as `billing:production`. This is an
+/// opt-in key format. The caller reserves the entire encoded prefix for this
+/// cache; do not reuse a prefix containing unrelated data. Legacy keys outside
+/// that prefix are neither read, migrated nor deleted. This is not a Redis ACL.
+///
+/// # Errors
+///
+/// Returns an error for an empty namespace or a failed Redis connection.
+pub async fn new_namespaced(
+    config: &RedisCacheConfig,
+    namespace: &str,
+) -> CacheResult<crate::cache::Cache> {
+    let prefix = namespace_prefix(namespace)?;
+    let pool = create_pool(config).await?;
+    Ok(crate::cache::Cache::new(Box::new(Redis {
+        pool,
+        prefix: Some(prefix),
+    })))
+}
+
+async fn create_pool(config: &RedisCacheConfig) -> CacheResult<Pool<RedisConnectionManager>> {
     let manager = RedisConnectionManager::new(config.uri.clone())?;
-    let pool = Pool::builder()
+    Ok(Pool::builder()
         .max_size(config.max_size)
         .build(manager)
-        .await?;
+        .await?)
+}
 
-    Ok(crate::cache::Cache::new(Redis::from(pool)))
+fn namespace_prefix(namespace: &str) -> CacheResult<String> {
+    if namespace.trim().is_empty() {
+        return Err(CacheError::Any(
+            "Redis cache namespace must not be empty".into(),
+        ));
+    }
+    // The byte length prevents namespaces containing ':' from overlapping.
+    Ok(format!("pipi:cache:v1:{}:{namespace}:", namespace.len()))
+}
+
+fn prefix_pattern(prefix: &str) -> String {
+    let mut pattern = String::new();
+    for ch in prefix.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('*');
+    pattern
 }
 
 /// Represents the Redis cache driver.
 #[derive(Clone, Debug)]
 pub struct Redis {
     pool: Pool<RedisConnectionManager>,
+    prefix: Option<String>,
 }
 
 impl Redis {
-    /// Constructs a new [`Redis`] instance from a given connection pool.
+    /// Constructs a legacy, unprefixed [`Redis`] instance from a connection pool.
+    /// Its bulk clear operation is refused; use [`Self::from_namespaced`] for
+    /// an explicitly scoped cache.
     ///
     /// # Returns
     ///
     /// A boxed [`CacheDriver`] instance.
     #[must_use]
     pub fn from(pool: Pool<RedisConnectionManager>) -> Box<dyn CacheDriver> {
-        Box::new(Self { pool })
+        Box::new(Self { pool, prefix: None })
+    }
+
+    /// Constructs a namespaced driver using an existing connection pool.
+    ///
+    /// See [`new_namespaced`] for namespace and legacy-data semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the namespace is empty or whitespace only.
+    pub fn from_namespaced(
+        pool: Pool<RedisConnectionManager>,
+        namespace: &str,
+    ) -> CacheResult<Box<dyn CacheDriver>> {
+        Ok(Box::new(Self {
+            pool,
+            prefix: Some(namespace_prefix(namespace)?),
+        }))
+    }
+
+    fn key(&self, key: &str) -> String {
+        self.prefix
+            .as_ref()
+            .map_or_else(|| key.to_owned(), |prefix| format!("{prefix}{key}"))
     }
 }
 
@@ -74,7 +151,7 @@ impl CacheDriver for Redis {
     /// Returns a `CacheError` if there is an error during the operation.
     async fn contains_key(&self, key: &str) -> CacheResult<bool> {
         let mut connection = self.pool.get().await?;
-        Ok(connection.exists(key).await?)
+        Ok(connection.exists(self.key(key)).await?)
     }
 
     /// Retrieves a value from the cache based on the provided key.
@@ -84,7 +161,7 @@ impl CacheDriver for Redis {
     /// Returns a `CacheError` if there is an error during the operation.
     async fn get(&self, key: &str) -> CacheResult<Option<String>> {
         let mut conn = self.pool.get().await?;
-        let result: Option<String> = conn.get(key).await?;
+        let result: Option<String> = conn.get(self.key(key)).await?;
         Ok(result)
     }
 
@@ -95,7 +172,7 @@ impl CacheDriver for Redis {
     /// Returns a `CacheError` if there is an error during the operation.
     async fn insert(&self, key: &str, value: &str) -> CacheResult<()> {
         let mut conn = self.pool.get().await?;
-        conn.set::<_, _, ()>(key, value).await?;
+        conn.set::<_, _, ()>(self.key(key), value).await?;
         Ok(())
     }
 
@@ -114,7 +191,7 @@ impl CacheDriver for Redis {
     ) -> CacheResult<()> {
         let mut conn = self.pool.get().await?;
         // Redis expects the expiry in seconds as a u64
-        conn.set_ex::<_, _, ()>(key, value, duration.as_secs())
+        conn.set_ex::<_, _, ()>(self.key(key), value, duration.as_secs())
             .await?;
         Ok(())
     }
@@ -126,18 +203,60 @@ impl CacheDriver for Redis {
     /// Returns a `CacheError` if there is an error during the operation.
     async fn remove(&self, key: &str) -> CacheResult<()> {
         let mut conn = self.pool.get().await?;
-        conn.del::<_, ()>(key).await?;
+        conn.del::<_, ()>(self.key(key)).await?;
         Ok(())
     }
 
-    /// Clears all key-value pairs from the cache.
+    /// Clears this namespace using incremental SCAN and batched UNLINK.
+    ///
+    /// This is not an atomic snapshot: concurrent writes may or may not be
+    /// removed. Quiesce writers first when a completely empty cache is needed.
+    /// Errors can leave a partially cleared namespace; retrying is safe.
     ///
     /// # Errors
     ///
-    /// Returns a `CacheError` if there is an error during the operation.
+    /// Refuses legacy/unprefixed caches, without connecting or deleting anything.
+    /// Also returns errors from Redis (UNLINK requires Redis 4 or later).
     async fn clear(&self) -> CacheResult<()> {
+        let prefix = self.prefix.as_ref().ok_or_else(|| {
+            CacheError::Any(
+                "Redis cache clear refused: legacy keys have no ownership namespace; use \
+                 new_namespaced or from_namespaced (legacy data is not migrated)"
+                    .into(),
+            )
+        })?;
+        let pattern = prefix_pattern(prefix);
         let mut conn = self.pool.get().await?;
-        cmd("FLUSHDB").query_async::<()>(&mut *conn).await?;
+        let mut cursor = 0_u64;
+        const BATCH_SIZE: usize = 256;
+        loop {
+            // COUNT is a hint, not a hard limit. Bound each deletion separately.
+            let (next, keys): (u64, Vec<Vec<u8>>) = cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(BATCH_SIZE)
+                .query_async(&mut *conn)
+                .await?;
+            for batch in keys.chunks(BATCH_SIZE) {
+                let owned: Vec<&[u8]> = batch
+                    .iter()
+                    .filter(|key| key.starts_with(prefix.as_bytes()))
+                    .map(Vec::as_slice)
+                    .collect();
+                if !owned.is_empty() {
+                    cmd("UNLINK")
+                        .arg(owned)
+                        .query_async::<usize>(&mut *conn)
+                        .await?;
+                }
+            }
+            cursor = next;
+            if cursor == 0 {
+                break;
+            }
+        }
         Ok(())
     }
 }
@@ -247,7 +366,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_clear() {
+    async fn legacy_clear_is_refused() {
         let (redis, _container) = setup_redis_driver().await;
 
         let keys = vec!["key1", "key2", "key3"];
@@ -265,10 +384,14 @@ mod tests {
                 .expect("Failed to check if key exists"));
         }
 
-        redis.clear().await.expect("Failed to clear cache");
+        let error = redis
+            .clear()
+            .await
+            .expect_err("legacy clear must be refused");
+        assert!(error.to_string().contains("no ownership namespace"));
 
         for key in &keys {
-            assert!(!redis
+            assert!(redis
                 .contains_key(key)
                 .await
                 .expect("Failed to check if key exists after clear"));

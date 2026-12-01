@@ -32,7 +32,7 @@ impl Task for UserCreate {
         };
 
         // Create user with password using the same logic as register controller
-        let res = users::Model::create_with_password(&app_context.db, &register_params).await;
+        let res = users::Model::create_with_password_async(app_context, &register_params).await;
 
         let user = match res {
             Ok(user) => {
@@ -50,9 +50,9 @@ impl Task for UserCreate {
                     user_email = &register_params.email,
                     "could not create user via task"
                 );
-                return Err(Error::string(
-                    &format!("Failed to create user. err: {err}",),
-                ));
+                return Err(Error::string(&format!(
+                    "Failed to create user. err: {err}"
+                )));
             }
         };
 

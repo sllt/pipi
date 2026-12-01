@@ -1,6 +1,6 @@
 [package]
 name = "pipi-gen"
-version = "0.1.1"
+version = "0.2.0"
 description = "Pipi generators"
 homepage = "https://github.com/sllt/pipi"
 documentation = "https://docs.rs/pipi-gen"

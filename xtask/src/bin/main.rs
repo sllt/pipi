@@ -1,10 +1,7 @@
 use std::env;
 
 use cargo_metadata::{semver::Version, MetadataCommand, Package};
-use clap::{
-    ArgAction::{SetFalse, SetTrue},
-    Parser, Subcommand,
-};
+use clap::{ArgAction::SetTrue, Parser, Subcommand};
 use xtask::versions;
 
 #[derive(Parser)]
@@ -23,16 +20,17 @@ enum Commands {
         #[arg(short, long, action = SetTrue)]
         quick: bool,
     },
-    /// Bump pipi version in all dependencies places
-    DeprecatedBumpVersion {
-        #[arg(name = "VERSION")]
-        new_version: Version,
-        #[arg(short, long, action = SetFalse)]
-        exclude_starters: bool,
-    },
+    /// Bump pipi-rs, pipi-gen, pipi-cli, and PIPI_VERSION consistently
+    #[clap(alias = "bump-version")]
     Bump {
         #[arg(name = "VERSION")]
         new_version: Version,
+        /// Skip interactive confirmation prompt
+        #[arg(short, long, action = SetTrue)]
+        yes: bool,
+        /// Skip running pipi-new tests before bumping version files
+        #[arg(long, action = SetTrue)]
+        skip_tests: bool,
     },
 }
 
@@ -51,9 +49,10 @@ fn main() -> eyre::Result<()> {
             println!("{}", xtask::out::print_ci_results(&res));
             xtask::CmdExit::ok()
         }
-        Commands::DeprecatedBumpVersion {
+        Commands::Bump {
             new_version,
-            exclude_starters,
+            yes,
+            skip_tests,
         } => {
             let meta = MetadataCommand::new()
                 .manifest_path("./Cargo.toml")
@@ -61,31 +60,13 @@ fn main() -> eyre::Result<()> {
                 .exec()
                 .unwrap();
             let root: &Package = meta.root_package().unwrap();
-            if xtask::prompt::confirmation(&format!(
-                "upgrading pipi version from {} to {}",
-                root.version, new_version,
-            ))? {
-                xtask::bump_version::BumpVersion {
-                    base_dir: project_dir,
-                    version: new_version,
-                    bump_starters: exclude_starters,
-                }
-                .run()?;
-            }
-            xtask::CmdExit::ok()
-        }
-        Commands::Bump { new_version } => {
-            let meta = MetadataCommand::new()
-                .manifest_path("./Cargo.toml")
-                .current_dir(&project_dir)
-                .exec()
-                .unwrap();
-            let root: &Package = meta.root_package().unwrap();
-            if xtask::prompt::confirmation(&format!(
-                "upgrading pipi version from {} to {}",
-                root.version, new_version,
-            ))? {
-                versions::bump_version(&new_version.to_string())?;
+            let confirmed = yes
+                || xtask::prompt::confirmation(&format!(
+                    "upgrading pipi version from {} to {}",
+                    root.version, new_version,
+                ))?;
+            if confirmed {
+                versions::bump_version(&new_version.to_string(), skip_tests)?;
             }
             xtask::CmdExit::ok()
         }

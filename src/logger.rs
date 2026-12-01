@@ -71,6 +71,7 @@ impl std::fmt::Display for LogLevel {
 // Function to initialize the logger based on the provided configuration
 const MODULE_WHITELIST: &[&str] = &[
     "pipi",
+    "taozi",
     "sea_orm_migration",
     "tower_http",
     "sqlx::query",
@@ -170,10 +171,10 @@ pub fn init<H: Hooks>(config: &config::Logger) -> Result<()> {
 
     if !layers.is_empty() {
         let env_filter = init_env_filter::<H>(config.override_filter.as_ref(), &config.level);
-        tracing_subscriber::registry()
+        let _ = tracing_subscriber::registry()
             .with(layers)
             .with(env_filter)
-            .init();
+            .try_init();
     }
     Ok(())
 }

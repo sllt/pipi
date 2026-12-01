@@ -201,26 +201,56 @@ pub fn extract_db_name(conn_str: &str) -> AppResult<&str> {
         .and_then(|cap| cap.get(1).map(|db| db.as_str()))
         .ok_or_else(|| Error::string("could not extract db_name"))
 }
-///  Create a new database. This functionality is currently exclusive to Postgre
+fn parse_postgres_create_target(db_uri: &str) -> AppResult<(String, String)> {
+    let (scheme, rest) = db_uri
+        .strip_prefix("postgres://")
+        .map(|r| ("postgres", r))
+        .or_else(|| {
+            db_uri
+                .strip_prefix("postgresql://")
+                .map(|r| ("postgresql", r))
+        })
+        .ok_or_else(|| {
+            Error::string("Only Postgres databases are supported for database creation")
+        })?;
+
+    let suffix_idx = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (before_suffix, suffix) = rest.split_at(suffix_idx);
+
+    let (authority, path) = before_suffix.split_once('/').ok_or_else(|| {
+        Error::string(
+            "The specified database name was not found in the given Postgres database URI",
+        )
+    })?;
+
+    if authority.is_empty() || path.is_empty() || path.contains('/') || path.contains('\0') {
+        return Err(Error::string(
+            "Invalid database name in Postgres database URI",
+        ));
+    }
+
+    let maintenance_uri = format!("{scheme}://{authority}/postgres{suffix}");
+    Ok((maintenance_uri, path.to_string()))
+}
+
+fn quote_pg_identifier(ident: &str) -> AppResult<String> {
+    if ident.is_empty() || ident.len() > 63 || ident.contains('\0') {
+        return Err(Error::string("Invalid Postgres database identifier"));
+    }
+    Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
+}
+
+/// Create a new database. This functionality is currently exclusive to Postgres
 /// databases.
 ///
 /// # Errors
 ///
-/// Returns a [`sea_orm::DbErr`] if an error occurs during run migration up.
+/// Returns an error if the URI is invalid or database creation fails.
 pub async fn create(db_uri: &str) -> AppResult<()> {
-    if !db_uri.starts_with("postgres://") {
-        return Err(Error::string(
-            "Only Postgres databases are supported for table creation",
-        ));
-    }
-    let db_name = extract_db_name(db_uri).map_err(|_| {
-        Error::string("The specified table name was not found in the given Postgres database URI")
-    })?;
-
-    let conn = db_uri.replace(db_name, "/postgres");
+    let (conn, db_name) = parse_postgres_create_target(db_uri)?;
     let db = Database::connect(conn).await?;
 
-    Ok(create_postgres_database(db_name, &db).await?)
+    Ok(create_postgres_database(&db_name, &db).await?)
 }
 
 /// Apply migrations to the database using the provided migrator.
@@ -260,8 +290,59 @@ pub async fn status<M: MigratorTrait>(db: &DatabaseConnection) -> Result<(), sea
 ///
 /// Returns a [`sea_orm::DbErr`] if an error occurs during reset databases.
 pub async fn reset<M: MigratorTrait>(db: &DatabaseConnection) -> Result<(), sea_orm::DbErr> {
+    if db.get_database_backend() == DatabaseBackend::Sqlite {
+        drop_sqlite_tables(db).await?;
+        return migrate::<M>(db).await;
+    }
     M::fresh(db).await?;
     migrate::<M>(db).await
+}
+
+async fn drop_sqlite_tables(db: &DatabaseConnection) -> Result<(), sea_orm::DbErr> {
+    use sqlx::Row as _;
+
+    let mut conn = db
+        .get_sqlite_connection_pool()
+        .acquire()
+        .await
+        .map_err(|err| sea_orm::DbErr::Custom(err.to_string()))?;
+
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(err)))?;
+
+    let drop_result: Result<(), sea_orm::DbErr> = async {
+        let rows = sqlx::query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(err)))?;
+
+        for row in rows {
+            let table_name: String = row
+                .try_get("name")
+                .map_err(|err| sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(err)))?;
+            let quoted = table_name.replace('"', "\"\"");
+            let stmt = format!("DROP TABLE IF EXISTS \"{quoted}\"");
+            sqlx::query(&stmt)
+                .execute(&mut *conn)
+                .await
+                .map_err(|err| sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(err)))?;
+        }
+        Ok(())
+    }
+    .await;
+
+    let restore_result = sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(err)));
+
+    drop_result?;
+    restore_result?;
+    Ok(())
 }
 
 use sea_orm::EntityName;
@@ -744,8 +825,10 @@ async fn create_postgres_database(
     }
 
     let with_options = env_vars::get_or_default(env_vars::POSTGRES_DB_OPTIONS, "ENCODING='UTF8'");
+    let quoted_db_name =
+        quote_pg_identifier(db_name).map_err(|err| sea_orm::DbErr::Custom(err.to_string()))?;
 
-    let query = format!("CREATE DATABASE {db_name} WITH {with_options}");
+    let query = format!("CREATE DATABASE {quoted_db_name} WITH {with_options}");
     tracing::info!(query, "creating postgres database");
 
     db.execute(sea_orm::Statement::from_string(
@@ -1825,5 +1908,133 @@ model-extra-derives = "ts_rs::Ts"
             --max-connections 1 --model-extra-derives ts_rs::Ts --output-dir src/models/_entities \
             --with-copy-enums --with-serde none";
         assert_eq!(cmd.command().join(" "), expected);
+    }
+
+    #[test]
+    fn test_parse_postgres_create_target_variants() {
+        let (conn, db_name) =
+            parse_postgres_create_target("postgres://pipi:pipi@localhost:5432/pipi").unwrap();
+        assert_eq!(conn, "postgres://pipi:pipi@localhost:5432/postgres");
+        assert_eq!(db_name, "pipi");
+
+        let (conn, db_name) = parse_postgres_create_target(
+            "postgresql://user:pass@db.example.com:5433/my-app_dev?sslmode=require",
+        )
+        .unwrap();
+        assert_eq!(
+            conn,
+            "postgresql://user:pass@db.example.com:5433/postgres?sslmode=require"
+        );
+        assert_eq!(db_name, "my-app_dev");
+
+        assert!(parse_postgres_create_target("sqlite://app.sqlite").is_err());
+        assert!(parse_postgres_create_target("postgres://pipi:pipi@localhost:5432/").is_err());
+        assert!(parse_postgres_create_target("postgres://pipi:pipi@localhost:5432").is_err());
+    }
+
+    #[test]
+    fn test_quote_pg_identifier() {
+        assert_eq!(quote_pg_identifier("my-app_dev").unwrap(), "\"my-app_dev\"");
+        assert_eq!(quote_pg_identifier("a\"b").unwrap(), "\"a\"\"b\"");
+        assert!(quote_pg_identifier("").is_err());
+        assert!(quote_pg_identifier("bad\0name").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_reset_multi_connection_with_dangling_fk() {
+        struct UsersMigration;
+        impl sea_orm_migration::MigrationName for UsersMigration {
+            fn name(&self) -> &'static str {
+                "m20260101_000001_users"
+            }
+        }
+        #[async_trait::async_trait]
+        impl sea_orm_migration::MigrationTrait for UsersMigration {
+            async fn up(
+                &self,
+                manager: &sea_orm_migration::SchemaManager,
+            ) -> Result<(), sea_orm::DbErr> {
+                manager
+                    .get_connection()
+                    .execute_unprepared("CREATE TABLE users (id INTEGER PRIMARY KEY)")
+                    .await?;
+                Ok(())
+            }
+
+            async fn down(
+                &self,
+                manager: &sea_orm_migration::SchemaManager,
+            ) -> Result<(), sea_orm::DbErr> {
+                manager
+                    .get_connection()
+                    .execute_unprepared("DROP TABLE IF EXISTS users")
+                    .await?;
+                Ok(())
+            }
+        }
+
+        struct JoinTableMigration;
+        impl sea_orm_migration::MigrationName for JoinTableMigration {
+            fn name(&self) -> &'static str {
+                "m20260101_000002_users_groups"
+            }
+        }
+        #[async_trait::async_trait]
+        impl sea_orm_migration::MigrationTrait for JoinTableMigration {
+            async fn up(
+                &self,
+                manager: &sea_orm_migration::SchemaManager,
+            ) -> Result<(), sea_orm::DbErr> {
+                manager
+                    .get_connection()
+                    .execute_unprepared(
+                        "CREATE TABLE users_groups (\
+                            user_id INTEGER NOT NULL REFERENCES users(id), \
+                            group_id INTEGER NOT NULL REFERENCES groups(id)\
+                        )",
+                    )
+                    .await?;
+                Ok(())
+            }
+
+            async fn down(
+                &self,
+                manager: &sea_orm_migration::SchemaManager,
+            ) -> Result<(), sea_orm::DbErr> {
+                manager
+                    .get_connection()
+                    .execute_unprepared("DROP TABLE IF EXISTS users_groups")
+                    .await?;
+                Ok(())
+            }
+        }
+
+        struct TestMigrator;
+        #[async_trait::async_trait]
+        impl MigratorTrait for TestMigrator {
+            fn migrations() -> Vec<Box<dyn sea_orm_migration::MigrationTrait>> {
+                vec![Box::new(UsersMigration), Box::new(JoinTableMigration)]
+            }
+        }
+
+        let (mut config, _tree_fs) =
+            crate::tests_cfg::config::get_sqlite_test_config("reset_multi_conn");
+        config.min_connections = 2;
+        config.max_connections = 5;
+
+        let db = connect(&config).await.expect("connect sqlite");
+
+        for _ in 0..4 {
+            reset::<TestMigrator>(&db)
+                .await
+                .expect("reset should succeed even with multi-connection SQLite pool");
+
+            let count = get_value(
+                &db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('users', 'users_groups')",
+            )
+            .await;
+            assert_eq!(count, "2");
+        }
     }
 }

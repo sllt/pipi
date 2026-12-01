@@ -176,7 +176,19 @@ impl JobRegistry {
                                 }
                             }
                         } else {
-                            error!(job_name = %job.name, "No handler registered for job");
+                            let err = crate::Error::string(&format!(
+                                "no handler registered for job `{}`",
+                                job.name
+                            ));
+                            error!(job_id = %job.id, job_name = %job.name, "No handler registered for job");
+                            if let Err(fail_err) = fail_job(&pool, &job.id, &err).await {
+                                error!(
+                                    error = %fail_err,
+                                    job_id = %job.id,
+                                    job_name = %job.name,
+                                    "Failed to mark unregistered job as failed"
+                                );
+                            }
                         }
                     } else {
                         tokio::select! {
@@ -231,7 +243,7 @@ pub async fn initialize_database(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
         &format!(r"
             CREATE TABLE IF NOT EXISTS sqlt_pipi_queue (
-                id TEXT NOT NULL,
+                id TEXT NOT NULL PRIMARY KEY,
                 name TEXT NOT NULL,
                 task_data JSON NOT NULL,
                 status TEXT NOT NULL DEFAULT '{}',
@@ -1506,5 +1518,57 @@ mod tests {
         // 6. No more jobs should be available for untagged worker
         let job = dequeue(&pool, &[]).await.expect("dequeue failed");
         assert!(job.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_unregistered_job_transitions_to_failed() {
+        let tree_fs = tree_fs::TreeBuilder::default()
+            .drop(true)
+            .create()
+            .expect("create temp folder");
+        let pool = init(&tree_fs.root).await;
+        assert!(initialize_database(&pool).await.is_ok());
+
+        let job_id = enqueue(
+            &pool,
+            "UnregisteredWorker",
+            serde_json::json!({"payload": 123}),
+            Utc::now(),
+            None,
+            None,
+        )
+        .await
+        .expect("enqueue unregistered job");
+
+        let registry = JobRegistry::new();
+        let token = CancellationToken::new();
+        let handles = registry.run(
+            &pool,
+            &RunOpts {
+                num_workers: 1,
+                poll_interval_sec: 1,
+            },
+            &token,
+            &[],
+        );
+
+        let mut final_status = None;
+        for _ in 0..40 {
+            let jobs = get_jobs(&pool, None, None).await.expect("get jobs");
+            if let Some(job) = jobs.into_iter().find(|j| j.id == job_id) {
+                if job.status == JobStatus::Failed {
+                    final_status = Some(job.status);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        token.cancel();
+        for handle in handles {
+            let _ = handle.await;
+        }
+
+        assert_eq!(final_status, Some(JobStatus::Failed));
     }
 }

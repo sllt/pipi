@@ -2,7 +2,35 @@
 
 
 
-##  Unreleased
+## v0.2.0 (2026-12-01)
+### Taozi Stateful Supervision Microkernel
+- Integrate `taozi = "0.1.0"` as Pipi's built-in stateful supervision microkernel (`src/runtime/`), embedding `AppContext.actors` and `AppContext.runtime` with strict reverse supervision tree teardown (`cron -> queue -> app -> async_jobs -> compute`).
+- Add `Hooks::register_runtime(&mut RuntimeRegistry, &AppContext)` supporting supervised `Shared` and `Pinned (!Send)` actors, long-lived daemons (`Fatal` / `Restart` / `Degrade` + `wait_ready` + `required` readiness coupling), and typed in-process cron jobs.
+- Add `ActorHandle<A>` / `NamedActor` Axum extractors and HTTP error mappings `Error::Overloaded` (`429`), `Error::Timeout` (`504`), and `Error::ServiceUnavailable` (`503`).
+- Add bounded `ComputeGate` (`pipi/compute`) with cancellation-safe `hash::hash_password_async` and `hash::verify_password_async`.
+- Route `WorkerMode::BackgroundAsync` through the supervised bounded `AsyncJobPool` (`pipi/async_jobs`) and add `BackgroundWorker::perform_later_wait`.
+- Replace `tokio-cron-scheduler` and `duct_sh` with supervised `CronSupervisorActor` (`pipi/cron`) supporting `OverlapPolicy` and `kill_on_drop(true)` subprocess management.
+- Unify startup rollback and 3-phase graceful shutdown (`Quiescing -> Draining -> TreeStopping`) across all `StartMode`s, draining HTTP connections before calling `Hooks::on_shutdown`.
+- Upgrade `/_readiness` with zero-I/O fast-fail when not ready and `/_health` with `ctx.actors.detect_deadlock_cycles()` deadlock detection.
+- Upgrade MSRV to `rust-version = "1.88"` (keeping `edition = "2021"`).
+- Add `cargo pipi generate actor <name> [--pinned]` generator and `register_runtime` hook in `pipi-new` templates.
+
+### Security, CLI, Queue & Scaffold Hardening
+- Refactor `cli::main` into 3 on-demand tiers (pure local, config-only, single `AppContext` + guaranteed `shutdown_standalone`), eliminating duplicate context initialization and allowing `version`, `generate`, `doctor --config`, `scheduler`, and `db create` to run without an existing DB connection.
+- Fix `db::create` Postgres URI parsing (`postgres://` and `postgresql://`) and safe identifier quoting in `CREATE DATABASE`.
+- Harden `pipi-new` auth templates: enforce `email_verified_at` on login, enforce expiration on verification and password reset tokens, clear `email_verification_token` on verification, atomically consume reset and magic-link tokens, validate password length (`8..=128`), remove hardcoded email domain allowlist in magic-link, and hash/verify passwords asynchronously via `ComputeGate`.
+- Replace empty `config/production.yaml` with templated `config/production.yaml.t`, fix default DB pool settings, add `BackgroundOption::DbQueue` wizard option, and modernize generated GitHub Actions CI workflow.
+- Redact sensitive path/query tokens in HTTP request logs and redact secrets/URI passwords in `Config::Display` (`doctor --config`).
+- Fix `describe::method_action` to extract all HTTP methods chained on a `MethodRouter` and remove duplicate call in `Routes::add`.
+- Fail unregistered persistent queue jobs across Postgres/SQLite/Redis instead of leaving them stuck in `processing`, preserve original `job.data` on Redis `fail_job` via dedicated `job.error`, and add `PRIMARY KEY` + Postgres `(status, run_at)` index.
+- Refuse legacy Redis cache/queue bulk clearing instead of flushing shared data; Redis `dangerously_flush: true` now fails without deleting keys.
+- Add opt-in `new_namespaced` / `Redis::from_namespaced` cache constructors with literal namespace matching and incremental, batched clearing.
+- Return `QueueProviderMissing` when queue-mode submission or provider creation has no queue configured.
+- Preserve HTTP status and public error details through nested backtrace wrappers; backtrace output failures no longer panic in the response path.
+- Fix `xtask bump` / `bump-version` to synchronize `Cargo.toml`, `pipi-gen/Cargo.toml`, `pipi-new/Cargo.toml`, and `pipi-new/src/lib.rs` (`PIPI_VERSION`).
+- Clean up all workspace Clippy warnings for Rust 1.95–1.100.
+
+### Previous Unreleased Entries (included in `0.2.0`)
 - Fix `cargo fmt` error in `pipi-new` ([#1669](https://github.com/pipi-rs/pipi/pull/1669))
 - Fix UUID pattern in form field generation ([#1665](https://github.com/pipi-rs/pipi/pull/1665))
 - Add tests for auth extractor ([#1671](https://github.com/pipi-rs/pipi/pull/1671))

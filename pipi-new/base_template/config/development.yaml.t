@@ -45,9 +45,21 @@ server:
         uri: "/"
         path: "frontend/dist"
       fallback: "frontend/dist/index.html"
-  {%- endif -%}
+  {%- endif %}
 
-  {%- endif -%}
+  {%- endif %}
+
+# Taozi Supervision Runtime Configuration (optional; defaults apply when omitted)
+# runtime:
+#   pinned_shards: 0
+#   deadlock_check: true
+#   http_drain_timeout_ms: 5000
+#   shutdown_timeout_ms: 15000
+#   async_jobs:
+#     mailbox_capacity: 256
+#   compute:
+#     max_pending: 128
+#     max_password_bytes: 1024
 
 {%- if settings.background%}
 
@@ -57,7 +69,11 @@ workers:
   #   - BackgroundQueue - Workers operate asynchronously in the background, processing queued.
   #   - ForegroundBlocking - Workers operate in the foreground and block until tasks are completed.
   #   - BackgroundAsync - Workers operate asynchronously in the background, processing tasks with async capabilities.
+  {%- if settings.background.kind == "BackgroundDbQueue" %}
+  mode: BackgroundQueue
+  {%- else %}
   mode: {{settings.background.kind}}
+  {%- endif %}
 
   {% if settings.background.kind == "BackgroundQueue"%}
 # Queue Configuration
@@ -65,7 +81,17 @@ queue:
   kind: Redis
   # Redis connection URI
   uri: {% raw %}{{{% endraw %} get_env(name="REDIS_URL", default="redis://127.0.0.1") {% raw %}}}{% endraw %}
-  # Dangerously flush all data in Redis on startup. dangerous operation, make sure that you using this flag only on dev environments or test mode
+  # Keep false: legacy Redis queue keys have no application namespace; startup clearing is refused.
+  dangerously_flush: false
+  {%- elif settings.background.kind == "BackgroundDbQueue" and settings.db %}
+# Queue Configuration
+queue:
+  {%- if settings.db.kind == "pg" %}
+  kind: Postgres
+  {%- else %}
+  kind: Sqlite
+  {%- endif %}
+  uri: {% raw %}{{{% endraw %} get_env(name="DATABASE_URL", default="{{settings.db.endpoint | replace(from='NAME', to=settings.package_name) | replace(from='ENV', to='development')}}") {% raw %}}}{% endraw %}
   dangerously_flush: false
   {%- endif %}
 {%- endif -%}
@@ -107,13 +133,13 @@ database:
   # When enabled, the sql query will be logged.
   enable_logging: {{ get_env(name="DB_LOGGING", default="false") }}
   # Set the timeout duration when acquiring a connection.
-  connect_timeout: {% raw %}{{{% endraw %} get_env(name="DB_CONNECT_TIMEOUT", default="500") {% raw %}}}{% endraw %}
+  connect_timeout: {% raw %}{{{% endraw %} get_env(name="DB_CONNECT_TIMEOUT", default="5000") {% raw %}}}{% endraw %}
   # Set the idle duration before closing a connection.
-  idle_timeout: {% raw %}{{{% endraw %} get_env(name="DB_IDLE_TIMEOUT", default="500") {% raw %}}}{% endraw %}
+  idle_timeout: {% raw %}{{{% endraw %} get_env(name="DB_IDLE_TIMEOUT", default="300000") {% raw %}}}{% endraw %}
   # Minimum number of connections for a pool.
   min_connections: {% raw %}{{{% endraw %} get_env(name="DB_MIN_CONNECTIONS", default="1") {% raw %}}}{% endraw %}
   # Maximum number of connections for a pool.
-  max_connections: {% raw %}{{{% endraw %} get_env(name="DB_MAX_CONNECTIONS", default="1") {% raw %}}}{% endraw %}
+  max_connections: {% raw %}{{{% endraw %} get_env(name="DB_MAX_CONNECTIONS", default="10") {% raw %}}}{% endraw %}
   # Run migration up when application loaded
   auto_migrate: true
   # Truncate database when application loaded. This is a dangerous operation, make sure that you using this flag only on dev environments or test mode

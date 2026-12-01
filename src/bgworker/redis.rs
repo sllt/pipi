@@ -45,6 +45,8 @@ pub struct Job {
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
     pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 // Implementation for job creation and serialization
@@ -61,6 +63,7 @@ impl Job {
             created_at: Some(now),
             updated_at: Some(now),
             tags: None,
+            error: None,
         }
     }
 
@@ -206,7 +209,20 @@ impl JobRegistry {
                                 }
                             }
                         } else {
-                            error!(job = job.name, "no handler found for job");
+                            let err = crate::Error::string(&format!(
+                                "no handler found for job `{}`",
+                                job.name
+                            ));
+                            error!(job_id = %job.id, job = %job.name, "no handler found for job");
+                            if let Err(fail_err) =
+                                fail_job_with_conn(&mut conn, &job.id, &queue_name, &err).await
+                            {
+                                error!(
+                                    err = %fail_err,
+                                    job = ?job,
+                                    "cannot mark unregistered job as failed"
+                                );
+                            }
                         }
                     } else {
                         tokio::select! {
@@ -242,15 +258,26 @@ async fn get_connection(client: &RedisPool) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Clear tasks
+fn unscoped_clear_error() -> Error {
+    Error::string(
+        "Redis queue clear refused: legacy job/queue keys have no application ownership \
+         namespace; disable dangerously_flush and use a dedicated Redis database. \
+         No keys were deleted; automatic key migration is not supported",
+    )
+}
+
+/// Refuses bulk clearing of the legacy, unscoped Redis queue.
+///
+/// Shared prefixes such as `job:` cannot prove which application owns a key.
+/// No connection is opened and no keys are deleted. A dedicated database does
+/// not implicitly re-enable this operation; maintenance must be explicit.
 ///
 /// # Errors
 ///
-/// This function will return an error if it fails
-pub async fn clear(client: &RedisPool) -> Result<()> {
-    let mut conn = get_connection(client).await?;
-    redis::cmd("FLUSHDB").query_async::<()>(&mut conn).await?;
-    Ok(())
+/// Always returns an ownership-boundary error.
+#[allow(clippy::unused_async)]
+pub async fn clear(_client: &RedisPool) -> Result<()> {
+    Err(unscoped_clear_error())
 }
 
 /// Add a task
@@ -337,7 +364,7 @@ async fn dequeue_with_conn(
                 match Job::from_json(&json) {
                     Ok(job) => {
                         let should_process = if tags.is_empty() {
-                            job.tags.is_none() || job.tags.as_ref().map_or(true, Vec::is_empty)
+                            job.tags.as_ref().is_none_or(Vec::is_empty)
                         } else {
                             job.tags.as_ref().is_some_and(|job_tags| {
                                 job_tags.iter().any(|tag| tags.contains(tag))
@@ -389,6 +416,7 @@ async fn complete_job_with_conn(
             if let Some(interval) = interval_ms {
                 job.run_at = Utc::now() + chrono::Duration::milliseconds(interval);
                 job.status = JobStatus::Queued;
+                job.error = None;
                 let new_json = job.to_json()?;
                 let queue_key = format!("{QUEUE_KEY_PREFIX}{queue_name}");
                 let _: () = redis::pipe()
@@ -398,6 +426,7 @@ async fn complete_job_with_conn(
                     .await?;
             } else {
                 job.status = JobStatus::Completed;
+                job.error = None;
                 job.updated_at = Some(Utc::now());
                 let updated_json = job.to_json()?;
                 let _: () = conn.set(&job_key, &updated_json).await?;
@@ -420,8 +449,7 @@ async fn fail_job_with_conn(
     let job_json: Option<String> = conn.get(&job_key).await?;
     if let Some(json) = job_json {
         if let Ok(mut job) = Job::from_json(&json) {
-            let error_json = serde_json::json!({ "error": error.to_string() });
-            job.data = error_json;
+            job.error = Some(error.to_string());
             job.status = JobStatus::Failed;
             job.updated_at = Some(Utc::now());
             let updated_json = job.to_json()?;
@@ -532,190 +560,30 @@ fn should_include_job(job: &Job, status: Option<&Vec<JobStatus>>, age_days: Opti
     true
 }
 
-/// Clears jobs based on their status from the Redis queue.
-///
-/// This function removes all jobs with a status matching any of the statuses provided
-/// in the `status` argument. It searches through all queue keys and processing sets
-/// and removes matching jobs.
+/// Refuses status-based bulk clearing of the legacy, unscoped Redis queue.
 ///
 /// # Errors
 ///
-/// This function will return an error if it fails
-pub async fn clear_by_status(client: &RedisPool, status: Vec<JobStatus>) -> Result<()> {
-    let mut conn = get_connection(client).await?;
-
-    // Get all queue keys
-    let queue_pattern = format!("{QUEUE_KEY_PREFIX}*");
-    let queue_keys: Vec<String> = redis::cmd("KEYS")
-        .arg(&queue_pattern)
-        .query_async(&mut conn)
-        .await?;
-
-    // Get all processing keys
-    let processing_pattern = format!("{PROCESSING_KEY_PREFIX}*");
-    let processing_keys: Vec<String> = redis::cmd("KEYS")
-        .arg(&processing_pattern)
-        .query_async(&mut conn)
-        .await?;
-
-    // Get all job keys
-    let job_pattern = format!("{JOB_KEY_PREFIX}*");
-    let job_keys: Vec<String> = redis::cmd("KEYS")
-        .arg(&job_pattern)
-        .query_async(&mut conn)
-        .await?;
-
-    // Process queues
-    for queue_key in queue_keys {
-        // Get all jobs in the queue
-        let job_ids: Vec<String> = conn.lrange(&queue_key, 0, -1).await?;
-
-        // Process each job individually
-        for job_id in job_ids {
-            let job_key = format!("{JOB_KEY_PREFIX}{job_id}");
-            let job_json: Option<String> = conn.get(&job_key).await?;
-            if let Some(json) = job_json {
-                if let Ok(job) = Job::from_json(&json) {
-                    if status.contains(&job.status) {
-                        let _: () = conn.lrem(&queue_key, 1, &job_id).await?;
-                        let _: () = conn.del(&job_key).await?;
-                    }
-                }
-            }
-        }
-    }
-
-    for processing_key in processing_keys {
-        let job_ids: Vec<String> = conn.smembers(&processing_key).await?;
-        for job_id in job_ids {
-            let job_key = format!("{JOB_KEY_PREFIX}{job_id}");
-            let job_json: Option<String> = conn.get(&job_key).await?;
-            if let Some(json) = job_json {
-                if let Ok(mut job) = Job::from_json(&json) {
-                    if job.status == JobStatus::Queued {
-                        job.status = JobStatus::Processing;
-                    }
-                    if status.contains(&job.status) {
-                        let _: () = conn.srem(&processing_key, &job_id).await?;
-                        let _: () = conn.del(&job_key).await?;
-                    }
-                }
-            }
-        }
-    }
-
-    for job_key in job_keys {
-        let job_json: Option<String> = conn.get(&job_key).await?;
-        if let Some(json) = job_json {
-            if let Ok(job) = Job::from_json(&json) {
-                if status.contains(&job.status) {
-                    let _: () = conn.del(&job_key).await?;
-                }
-            }
-        }
-    }
-
-    Ok(())
+/// Always returns an ownership-boundary error, without reading or deleting keys.
+/// A status filter does not establish application ownership.
+#[allow(clippy::unused_async)]
+pub async fn clear_by_status(_client: &RedisPool, _status: Vec<JobStatus>) -> Result<()> {
+    Err(unscoped_clear_error())
 }
 
-/// Clears jobs older than the specified number of days from the Redis queue.
-///
-/// This function removes all jobs that were created more than `age_days` days ago
-/// and have a status matching any of the statuses provided in the `status` argument.
-/// It searches through all queue keys and processing sets and removes matching jobs.
+/// Refuses age-based bulk clearing of the legacy, unscoped Redis queue.
 ///
 /// # Errors
 ///
-/// This function will return an error if it fails
+/// Always returns an ownership-boundary error, without reading or deleting keys.
+/// Age and status filters do not establish application ownership.
+#[allow(clippy::unused_async)]
 pub async fn clear_jobs_older_than(
-    client: &RedisPool,
-    age_days: i64,
-    status: Option<&Vec<JobStatus>>,
+    _client: &RedisPool,
+    _age_days: i64,
+    _status: Option<&Vec<JobStatus>>,
 ) -> Result<()> {
-    let mut conn = get_connection(client).await?;
-    let cutoff_date = Utc::now() - chrono::Duration::days(age_days);
-
-    // Get all queue keys
-    let queue_pattern = format!("{QUEUE_KEY_PREFIX}*");
-    let queue_keys: Vec<String> = redis::cmd("KEYS")
-        .arg(&queue_pattern)
-        .query_async(&mut conn)
-        .await?;
-
-    // Get all processing keys
-    let processing_pattern = format!("{PROCESSING_KEY_PREFIX}*");
-    let processing_keys: Vec<String> = redis::cmd("KEYS")
-        .arg(&processing_pattern)
-        .query_async(&mut conn)
-        .await?;
-
-    // Get all job keys
-    let job_pattern = format!("{JOB_KEY_PREFIX}*");
-    let job_keys: Vec<String> = redis::cmd("KEYS")
-        .arg(&job_pattern)
-        .query_async(&mut conn)
-        .await?;
-
-    // Process queues
-    for queue_key in queue_keys {
-        // Get all jobs in the queue
-        let job_ids: Vec<String> = conn.lrange(&queue_key, 0, -1).await?;
-
-        // Process each job individually
-        for job_id in job_ids {
-            let job_key = format!("{JOB_KEY_PREFIX}{job_id}");
-            let job_json: Option<String> = conn.get(&job_key).await?;
-            if let Some(json) = job_json {
-                if let Ok(job) = Job::from_json(&json) {
-                    let should_remove = job.created_at.is_some_and(|created_at| {
-                        created_at < cutoff_date && status.map_or(true, |s| s.contains(&job.status))
-                    });
-                    if should_remove {
-                        let _: () = conn.lrem(&queue_key, 1, &job_id).await?;
-                        let _: () = conn.del(&job_key).await?;
-                    }
-                }
-            }
-        }
-    }
-
-    for processing_key in processing_keys {
-        let job_ids: Vec<String> = conn.smembers(&processing_key).await?;
-        for job_id in job_ids {
-            let job_key = format!("{JOB_KEY_PREFIX}{job_id}");
-            let job_json: Option<String> = conn.get(&job_key).await?;
-            if let Some(json) = job_json {
-                if let Ok(mut job) = Job::from_json(&json) {
-                    if job.status == JobStatus::Queued {
-                        job.status = JobStatus::Processing;
-                    }
-                    let should_remove = job.created_at.is_some_and(|created_at| {
-                        created_at < cutoff_date && status.map_or(true, |s| s.contains(&job.status))
-                    });
-                    if should_remove {
-                        let _: () = conn.srem(&processing_key, &job_id).await?;
-                        let _: () = conn.del(&job_key).await?;
-                    }
-                }
-            }
-        }
-    }
-
-    for job_key in job_keys {
-        let job_json: Option<String> = conn.get(&job_key).await?;
-        if let Some(json) = job_json {
-            if let Ok(job) = Job::from_json(&json) {
-                let should_remove = job.created_at.is_some_and(|created_at| {
-                    created_at < cutoff_date && status.map_or(true, |s| s.contains(&job.status))
-                });
-                if should_remove {
-                    let _: () = conn.del(&job_key).await?;
-                }
-            }
-        }
-    }
-
-    Ok(())
+    Err(unscoped_clear_error())
 }
 
 /// Requeues failed or stalled jobs that are older than a specified number of minutes.
@@ -765,6 +633,7 @@ pub async fn requeue(client: &RedisPool, age_minutes: &i64) -> Result<()> {
                     };
                     if should_requeue {
                         job.status = JobStatus::Queued;
+                        job.error = None;
                         job.updated_at = Some(Utc::now());
                         let updated_json = job.to_json()?;
                         let _: () = conn.srem(&processing_key, &job_id).await?;
@@ -800,6 +669,7 @@ pub async fn requeue(client: &RedisPool, age_minutes: &i64) -> Result<()> {
                     };
                     if should_requeue {
                         job.status = JobStatus::Queued;
+                        job.error = None;
                         job.updated_at = Some(Utc::now());
                         let updated_json = job.to_json()?;
                         let _: () = conn.srem(&failed_key, &job_id).await?;
@@ -953,6 +823,7 @@ mod tests {
                 created_at: Some(now - chrono::Duration::days(15)),
                 updated_at: Some(now - chrono::Duration::days(15)),
                 tags: None,
+                error: None,
             };
 
             let mut conn = get_connection(client).await?;
@@ -1001,7 +872,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_can_clear_redis() {
+    async fn test_legacy_clear_is_refused() {
         // Setup Redis directly with testcontainer
         let (client, _container) = setup_redis().await;
 
@@ -1012,23 +883,28 @@ mod tests {
 
         // Verify data exists first
         let mut conn = get_connection(&client).await.expect("get connection");
-        let keys: Vec<String> = redis::cmd("KEYS")
+        let mut keys_before: Vec<String> = redis::cmd("KEYS")
             .arg("*")
             .query_async(&mut conn)
             .await
             .expect("get keys");
-        assert!(!keys.is_empty(), "Should have keys before clearing");
+        assert!(!keys_before.is_empty(), "Should have keys before clearing");
 
         // Clear data
-        assert!(clear(&client).await.is_ok());
+        let error = clear(&client).await.expect_err("unscoped clear must fail");
+        assert!(error
+            .to_string()
+            .contains("no application ownership namespace"));
 
-        // Verify data is gone
-        let keys: Vec<String> = redis::cmd("KEYS")
+        // Refusal must leave the existing keys untouched.
+        let mut keys_after: Vec<String> = redis::cmd("KEYS")
             .arg("*")
             .query_async(&mut conn)
             .await
             .expect("get keys");
-        assert!(keys.is_empty(), "All keys should be removed after clearing");
+        keys_before.sort();
+        keys_after.sort();
+        assert_eq!(keys_before, keys_after);
     }
 
     #[tokio::test]
@@ -1205,12 +1081,34 @@ mod tests {
             .expect("check membership");
         assert!(!is_member);
 
-        // Verify job has error data
+        // Verify job preserves original task_data and records error separately
         let job_key = String::from(JOB_KEY_PREFIX) + &job.id;
         let job_json: String = conn.get(&job_key).await.expect("get job");
         let failed_job = Job::from_json(&job_json).expect("parse job");
         assert_eq!(failed_job.status, JobStatus::Failed);
-        assert!(failed_job.data.get("error").is_some());
+        assert_eq!(failed_job.data, serde_json::json!({"task": "test"}));
+        assert_eq!(failed_job.error.as_deref(), Some("test failure"));
+    }
+
+    #[test]
+    fn job_serialization_preserves_data_and_optional_error() {
+        let mut job = Job::new(
+            "01TEST".to_string(),
+            "EmailWorker".to_string(),
+            serde_json::json!({"user_id": 7, "strict": true}),
+        );
+        let serialized_ok = job.to_json().expect("serialize ok job");
+        assert!(!serialized_ok.contains("\"error\""));
+
+        job.status = JobStatus::Failed;
+        job.error = Some("smtp timeout".to_string());
+        let serialized_failed = job.to_json().expect("serialize failed job");
+        let decoded = Job::from_json(&serialized_failed).expect("deserialize failed job");
+        assert_eq!(
+            decoded.data,
+            serde_json::json!({"user_id": 7, "strict": true})
+        );
+        assert_eq!(decoded.error.as_deref(), Some("smtp timeout"));
     }
 
     #[tokio::test]
@@ -1310,8 +1208,7 @@ mod tests {
     async fn test_job_filtering_by_tags() {
         let (client, _container) = setup_redis().await;
 
-        // Clear any existing data for clean test environment
-        assert!(clear(&client).await.is_ok());
+        // setup_redis provides a fresh container; no global cleanup is needed.
 
         // Create jobs with different tags using the proper enqueue function
         let args1 = serde_json::json!({"task": "task1"});
@@ -1373,59 +1270,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_can_clear_by_status_redis() {
-        // Setup Redis directly with testcontainer using the reliable method
+    async fn test_legacy_clear_by_status_is_refused() {
         let (client, _container) = setup_redis().await;
+        redis_seed_data(&client).await.expect("seed data");
+        let mut conn = get_connection(&client).await.expect("get connection");
+        let before: Option<String> = conn.get("job:job0").await.expect("read job");
+        assert!(before.is_some());
 
-        // Seed data with error handling
-        match redis_seed_data(&client).await {
-            Ok(()) => (),
-            Err(e) => panic!("Failed to seed data: {e}"),
-        }
+        let error = clear_by_status(&client, vec![JobStatus::Completed, JobStatus::Failed])
+            .await
+            .expect_err("unscoped clear must fail");
+        assert!(error
+            .to_string()
+            .contains("no application ownership namespace"));
 
-        // Count jobs by status before clearing
-        let all_jobs = get_all_jobs(&client).await;
-        let completed_count = all_jobs
-            .iter()
-            .filter(|j| j.status == JobStatus::Completed)
-            .count();
-        let failed_count = all_jobs
-            .iter()
-            .filter(|j| j.status == JobStatus::Failed)
-            .count();
-        let total_count = all_jobs.len();
-
-        // Clear completed and failed jobs
-        assert!(
-            clear_by_status(&client, vec![JobStatus::Completed, JobStatus::Failed])
-                .await
-                .is_ok()
-        );
-
-        // Verify jobs were cleared
-        let remaining_jobs = get_all_jobs(&client).await;
-        assert_eq!(
-            remaining_jobs.len(),
-            total_count - completed_count - failed_count
-        );
-        assert_eq!(
-            remaining_jobs
-                .iter()
-                .filter(|j| j.status == JobStatus::Completed)
-                .count(),
-            0
-        );
-        assert_eq!(
-            remaining_jobs
-                .iter()
-                .filter(|j| j.status == JobStatus::Failed)
-                .count(),
-            0
-        );
+        let after: Option<String> = conn.get("job:job0").await.expect("read job");
+        assert_eq!(before, after);
     }
 
     #[tokio::test]
-    async fn test_can_clear_jobs_older_than_with_status_redis() {
+    async fn test_legacy_clear_jobs_older_than_is_refused() {
         // Setup with clean Redis
         let (client, _container) = setup_redis().await;
 
@@ -1443,6 +1307,7 @@ mod tests {
             created_at: Some(Utc::now() - chrono::Duration::days(15)),
             updated_at: Some(Utc::now() - chrono::Duration::days(15)),
             tags: None,
+            error: Some("old failure".to_string()),
         };
 
         // Create an old completed job (older than 10 days)
@@ -1456,6 +1321,7 @@ mod tests {
             created_at: Some(Utc::now() - chrono::Duration::days(15)),
             updated_at: Some(Utc::now() - chrono::Duration::days(15)),
             tags: None,
+            error: None,
         };
 
         // Store both jobs directly
@@ -1476,14 +1342,14 @@ mod tests {
             .await
             .expect("set old completed job");
 
-        // Clear only failed jobs older than 10 days
+        // Even an age/status filter cannot establish application ownership.
         assert!(
             clear_jobs_older_than(&client, 10, Some(&vec![JobStatus::Failed]))
                 .await
-                .is_ok()
+                .is_err()
         );
 
-        // Check if old failed job was removed and old completed job still exists
+        // Both jobs must remain untouched.
         let exists_failed_after: bool = conn
             .exists(&old_failed_job_key)
             .await
@@ -1493,7 +1359,7 @@ mod tests {
             .await
             .expect("check completed job after");
 
-        assert!(!exists_failed_after, "Old failed job should be removed");
+        assert!(exists_failed_after, "Old failed job should still exist");
         assert!(
             exists_completed_after,
             "Old completed job should still exist"

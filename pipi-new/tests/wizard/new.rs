@@ -128,6 +128,10 @@ fn test_combination(db: DBOption, asset: AssetsOption, test_generator: bool) {
         // Generate data
         tester.run_generate(&vec!["data", "stocks"]);
 
+        // Generate Shared & Pinned Taozi actors
+        tester.run_generate(&vec!["actor", "counter"]);
+        tester.run_generate(&vec!["actor", "order_book", "--pinned"]);
+
         if db.enable() {
             // Generate Model
             if !settings.auth {

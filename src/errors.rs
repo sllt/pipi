@@ -110,6 +110,15 @@ pub enum Error {
     #[error("internal server error")]
     InternalServerError,
 
+    #[error("service overloaded: {0}")]
+    Overloaded(String),
+
+    #[error("operation timed out: {0}")]
+    Timeout(String),
+
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
+
     #[error(transparent)]
     InvalidHeaderValue(#[from] InvalidHeaderValue),
 
@@ -161,7 +170,64 @@ pub enum Error {
     AxumFormRejection(#[from] axum::extract::rejection::FormRejection),
 }
 
+impl From<taozi::Infallible> for Error {
+    fn from(val: taozi::Infallible) -> Self {
+        match val {}
+    }
+}
+
+impl From<taozi::SpawnError> for Error {
+    fn from(val: taozi::SpawnError) -> Self {
+        Self::Message(format!("actor spawn failed: {val}"))
+    }
+}
+
+impl From<taozi::ParseRefError> for Error {
+    fn from(val: taozi::ParseRefError) -> Self {
+        Self::Message(format!("invalid actor path: {val}"))
+    }
+}
+
+impl From<taozi::ParseNodeNameError> for Error {
+    fn from(val: taozi::ParseNodeNameError) -> Self {
+        Self::Message(format!("invalid actor node name: {val}"))
+    }
+}
+
 impl Error {
+    /// Convert a [`taozi::SendError`] into a structured Pipi runtime error.
+    pub fn from_send_error<M>(err: taozi::SendError<M>) -> Self {
+        match err {
+            taozi::SendError::MailboxFull(_) => Self::Overloaded("actor mailbox full".to_string()),
+            taozi::SendError::Closed(_) => Self::ServiceUnavailable("target actor stopped".into()),
+            taozi::SendError::NotFound(_) => {
+                Self::ServiceUnavailable("target actor not found".into())
+            }
+            taozi::SendError::SystemShutdown(_) => {
+                Self::ServiceUnavailable("actor system shutting down".into())
+            }
+        }
+    }
+
+    /// Convert a [`taozi::CallError`] into a Pipi error, preserving domain rejections.
+    pub fn from_call_error<M, R: Into<Self>>(err: taozi::CallError<M, R>) -> Self {
+        match err {
+            taozi::CallError::Rejected(rej) => rej.into(),
+            taozi::CallError::Send(send_err) => Self::from_send_error(send_err),
+            taozi::CallError::Timeout
+            | taozi::CallError::Failed(taozi::CallFailure::Unresponsive) => {
+                Self::Timeout("actor call timed out".to_string())
+            }
+            taozi::CallError::Failed(failure) => {
+                Self::ServiceUnavailable(format!("actor call failed: {failure}"))
+            }
+            taozi::CallError::Canceled => {
+                Self::ServiceUnavailable("actor call was canceled".to_string())
+            }
+            taozi::CallError::SelfCall => Self::InternalServerError,
+        }
+    }
+
     pub fn wrap(err: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Any(Box::new(err)) //.bt()
     }

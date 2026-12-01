@@ -31,8 +31,8 @@ use crate::controller;
 use crate::{
     app::{AppContext, Hooks},
     boot::{
-        create_app, create_context, list_endpoints, list_middlewares, run_scheduler, run_task,
-        start, RunDbCommand, ServeParams, StartMode,
+        boot_with_context, create_context, list_endpoints, list_middlewares, list_tasks,
+        run_scheduler_with_config, run_task, start, RunDbCommand, ServeParams, StartMode,
     },
     config::Config,
     doctor,
@@ -333,6 +333,15 @@ After running the migration, follow these steps to complete the process:
         /// Name of the thing to generate
         name: String,
     },
+    /// Generate a supervised Taozi actor
+    Actor {
+        /// Name of the actor to generate
+        name: String,
+
+        /// Generate a Tier B (`Pinned`, `!Send`) actor
+        #[arg(long, action)]
+        pinned: bool,
+    },
     /// Generate mailer
     Mailer {
         /// Name of the thing to generate
@@ -461,6 +470,7 @@ impl ComponentArg {
             Self::Task { name } => Ok(pipi_gen::Component::Task { name }),
             Self::Scheduler {} => Ok(pipi_gen::Component::Scheduler {}),
             Self::Worker { name } => Ok(pipi_gen::Component::Worker { name }),
+            Self::Actor { name, pinned } => Ok(pipi_gen::Component::Actor { name, pinned }),
             Self::Mailer { name } => Ok(pipi_gen::Component::Mailer { name }),
             Self::Data { name } => Ok(pipi_gen::Component::Data { name }),
             Self::Deployment { kind } => Ok(kind.to_generator_component(config)),
@@ -700,289 +710,393 @@ pub async fn playground<H: Hooks>() -> crate::Result<AppContext> {
 ///     cli::main::<App, Migrator>().await
 /// }
 /// ```
+fn init_cli_logger_from_config<H: Hooks>(config: &Config) -> crate::Result<()> {
+    if config.logger.pretty_backtrace {
+        std::env::set_var("RUST_BACKTRACE", "1");
+    }
+    logger::init::<H>(&config.logger)
+}
+
+fn init_cli_logger_with_context<H: Hooks>(app_context: &AppContext) -> crate::Result<()> {
+    if !H::init_logger(app_context)? {
+        logger::init::<H>(&app_context.config.logger)?;
+    }
+    Ok(())
+}
+
+fn run_watch_command(worker: Option<Vec<String>>, server_and_worker: bool) -> crate::Result<()> {
+    // cargo-watch -s 'cargo pipi start'
+    let mut cmd_str = String::from("cargo pipi start");
+
+    if let Some(worker_tags) = worker {
+        if worker_tags.is_empty() {
+            cmd_str.push_str(" --worker");
+        } else {
+            write!(cmd_str, " --worker={}", worker_tags.join(","))
+                .expect("Failed to write to string");
+        }
+    } else if server_and_worker {
+        cmd_str.push_str(" --server-and-worker");
+    }
+
+    cmd("cargo-watch", &["-s", &cmd_str]).run().map_err(|err| {
+        Error::Message(format!(
+            "failed to start with `cargo-watch`. Did you `cargo install \
+             cargo-watch`?. error details: `{err}`",
+        ))
+    })?;
+    Ok(())
+}
+
+fn print_middlewares<H: Hooks>(app_context: &AppContext, show_config: bool) {
+    let middlewares = list_middlewares::<H>(app_context);
+    for middleware in middlewares.iter().filter(|m| m.enabled) {
+        println!(
+            "{:<22} {}",
+            middleware.id.bold(),
+            if show_config {
+                middleware.detail.as_str()
+            } else {
+                ""
+            }
+        );
+    }
+    println!("\n");
+    for middleware in middlewares.iter().filter(|m| !m.enabled) {
+        println!("{:<22} (disabled)", middleware.id.bold().dimmed(),);
+    }
+}
+
 #[cfg(feature = "with-db")]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::cognitive_complexity)]
 pub async fn main<H: Hooks, M: MigratorTrait>() -> crate::Result<()> {
     let cli: Cli = Cli::parse();
-    let environment: Environment = cli.environment.unwrap_or_else(resolve_from_env).into();
 
-    let config = H::load_config(&environment).await?;
-    let app_context = create_context::<H>(&environment, config).await?;
-
-    if !H::init_logger(&app_context)? {
-        logger::init::<H>(&app_context.config.logger)?;
-    }
-
-    let task_span = create_root_span(&environment);
-    let _guard = task_span.enter();
-
+    // Tier 1: pure local commands (no config load, no AppContext or ActorSystem).
     match cli.command {
-        Commands::Start {
-            worker,
-            server_and_worker,
-            all,
-            binding,
-            port,
-            no_banner,
-        } => {
-            let start_mode = worker.map_or(
-                if server_and_worker {
-                    StartMode::ServerAndWorker
-                } else if all {
-                    StartMode::All
-                } else {
-                    StartMode::ServerOnly
-                },
-                |tags| StartMode::WorkerOnly { tags },
-            );
-
-            let boot_result =
-                create_app::<H, M>(start_mode, &environment, app_context.config).await?;
-            let serve_params = ServeParams {
-                port: port.map_or(boot_result.app_context.config.server.port, |p| p),
-                binding: binding
-                    .unwrap_or_else(|| boot_result.app_context.config.server.binding.clone()),
-            };
-            start::<H>(boot_result, serve_params, no_banner).await?;
-        }
-        #[cfg(feature = "with-db")]
-        Commands::Db { command } => {
-            if matches!(command, DbCommands::Create) {
-                db::create(&app_context.config.database.uri).await?;
-            } else {
-                run_db::<H, M>(&app_context, command.into()).await?;
-            }
-        }
-        #[cfg(any(feature = "bg_redis", feature = "bg_pg", feature = "bg_sqlt"))]
-        Commands::Jobs { command } => {
-            handle_job_command::<H>(command, &environment, app_context.config).await?;
-        }
-        Commands::Routes {} => {
-            let app_context = create_context::<H>(&environment, app_context.config).await?;
-            show_list_endpoints::<H>(&app_context);
-        }
-        Commands::Middleware { show_config } => {
-            let app_context = create_context::<H>(&environment, app_context.config).await?;
-            let middlewares = list_middlewares::<H>(&app_context);
-            for middleware in middlewares.iter().filter(|m| m.enabled) {
-                println!(
-                    "{:<22} {}",
-                    middleware.id.bold(),
-                    if show_config {
-                        middleware.detail.as_str()
-                    } else {
-                        ""
-                    }
-                );
-            }
-            println!("\n");
-            for middleware in middlewares.iter().filter(|m| !m.enabled) {
-                println!("{:<22} (disabled)", middleware.id.bold().dimmed(),);
-            }
-        }
-        Commands::Task { name, params } => {
-            let vars = task::Vars::from_cli_args(params);
-            let app_context = create_context::<H>(&environment, app_context.config).await?;
-            run_task::<H>(&app_context, name.as_ref(), &vars).await?;
-        }
-        Commands::Scheduler {
-            name,
-            config_path,
-            tag,
-            list,
-        } => {
-            let app_context = create_context::<H>(&environment, app_context.config).await?;
-            run_scheduler::<H>(&app_context, config_path.as_ref(), name, tag, list).await?;
-        }
-        #[cfg(debug_assertions)]
-        Commands::Generate { component } => {
-            handle_generate_command::<H>(component, &app_context.config)?;
-        }
-        Commands::Doctor {
-            config: config_arg,
-            production,
-        } => {
-            if config_arg {
-                println!("{}", &app_context.config);
-                println!("Environment: {}", &environment);
-            } else {
-                let mut should_exit = false;
-                for (_, check) in doctor::run_all::<H>(&app_context, production).await? {
-                    if !should_exit && !check.valid() {
-                        should_exit = true;
-                    }
-                    println!("{check}");
-                }
-                if should_exit {
-                    exit(1);
-                }
-            }
-        }
         Commands::Version {} => {
-            println!("{}", H::app_version(),);
+            println!("{}", H::app_version());
+            return Ok(());
         }
-
         Commands::Watch {
             worker,
             server_and_worker,
         } => {
-            // cargo-watch  -s 'cargo pipi start'
-            let mut cmd_str = String::from("cargo pipi start");
+            return run_watch_command(worker, server_and_worker);
+        }
+        command => {
+            let environment: Environment = cli.environment.unwrap_or_else(resolve_from_env).into();
+            let config = H::load_config(&environment).await?;
 
-            if let Some(worker_tags) = worker {
-                if worker_tags.is_empty() {
-                    cmd_str.push_str(" --worker");
-                } else {
-                    write!(cmd_str, " --worker={}", worker_tags.join(","))
-                        .expect("Failed to write to string");
+            // Tier 2: config-only commands (no DB/Queue/Cache connection or AppContext).
+            match command {
+                Commands::Doctor { config: true, .. } => {
+                    println!("{config}");
+                    println!("Environment: {environment}");
+                    return Ok(());
                 }
-            } else if server_and_worker {
-                cmd_str.push_str(" --server-and-worker");
-            }
+                #[cfg(debug_assertions)]
+                Commands::Generate { component } => {
+                    init_cli_logger_from_config::<H>(&config)?;
+                    let task_span = create_root_span(&environment);
+                    let _guard = task_span.enter();
+                    return handle_generate_command::<H>(component, &config);
+                }
+                #[cfg(feature = "with-db")]
+                Commands::Db {
+                    command: DbCommands::Create,
+                } => {
+                    init_cli_logger_from_config::<H>(&config)?;
+                    let task_span = create_root_span(&environment);
+                    let _guard = task_span.enter();
+                    return db::create(&config.database.uri).await;
+                }
+                Commands::Task { name: None, .. } => {
+                    init_cli_logger_from_config::<H>(&config)?;
+                    let task_span = create_root_span(&environment);
+                    let _guard = task_span.enter();
+                    list_tasks::<H>();
+                    return Ok(());
+                }
+                Commands::Scheduler {
+                    name,
+                    config_path,
+                    tag,
+                    list,
+                } => {
+                    init_cli_logger_from_config::<H>(&config)?;
+                    let task_span = create_root_span(&environment);
+                    let _guard = task_span.enter();
+                    return run_scheduler_with_config::<H>(
+                        &environment,
+                        &config,
+                        config_path.as_ref(),
+                        name,
+                        tag,
+                        list,
+                    )
+                    .await;
+                }
+                // Tier 3: single AppContext bootstrap + guaranteed teardown.
+                runtime_command => {
+                    let app_context = create_context::<H>(&environment, config).await?;
+                    if let Err(err) = init_cli_logger_with_context::<H>(&app_context) {
+                        app_context.runtime.shutdown_standalone(&app_context).await;
+                        return Err(err);
+                    }
 
-            cmd("cargo-watch", &["-s", &cmd_str]).run().map_err(|err| {
-                Error::Message(format!(
-                    "failed to start with `cargo-watch`. Did you `cargo install \
-                         cargo-watch`?. error details: `{err}`",
-                ))
-            })?;
+                    let task_span = create_root_span(&environment);
+                    let _guard = task_span.enter();
+
+                    match runtime_command {
+                        Commands::Start {
+                            worker,
+                            server_and_worker,
+                            all,
+                            binding,
+                            port,
+                            no_banner,
+                        } => {
+                            let start_mode = worker.map_or(
+                                if server_and_worker {
+                                    StartMode::ServerAndWorker
+                                } else if all {
+                                    StartMode::All
+                                } else {
+                                    StartMode::ServerOnly
+                                },
+                                |tags| StartMode::WorkerOnly { tags },
+                            );
+
+                            let boot_result =
+                                boot_with_context::<H, M>(start_mode, app_context).await?;
+                            let serve_params = ServeParams {
+                                port: port.unwrap_or(boot_result.app_context.config.server.port),
+                                binding: binding.unwrap_or_else(|| {
+                                    boot_result.app_context.config.server.binding.clone()
+                                }),
+                            };
+                            start::<H>(boot_result, serve_params, no_banner).await?;
+                        }
+                        #[cfg(feature = "with-db")]
+                        Commands::Db { command } => {
+                            let res = run_db::<H, M>(&app_context, command.into()).await;
+                            app_context.runtime.shutdown_standalone(&app_context).await;
+                            res?;
+                        }
+                        #[cfg(any(feature = "bg_redis", feature = "bg_pg", feature = "bg_sqlt"))]
+                        Commands::Jobs { command } => {
+                            let res = handle_job_command(&app_context, command).await;
+                            app_context.runtime.shutdown_standalone(&app_context).await;
+                            res?;
+                        }
+                        Commands::Routes {} => {
+                            show_list_endpoints::<H>(&app_context);
+                            app_context.runtime.shutdown_standalone(&app_context).await;
+                        }
+                        Commands::Middleware { show_config } => {
+                            print_middlewares::<H>(&app_context, show_config);
+                            app_context.runtime.shutdown_standalone(&app_context).await;
+                        }
+                        Commands::Task {
+                            name: Some(name),
+                            params,
+                        } => {
+                            let vars = task::Vars::from_cli_args(params);
+                            let res = run_task::<H>(&app_context, Some(&name), &vars).await;
+                            app_context.runtime.shutdown_standalone(&app_context).await;
+                            res?;
+                        }
+                        Commands::Doctor {
+                            config: false,
+                            production,
+                        } => {
+                            let mut should_exit = false;
+                            let res = doctor::run_all::<H>(&app_context, production).await;
+                            match res {
+                                Ok(checks) => {
+                                    for (_, check) in checks {
+                                        if !should_exit && !check.valid() {
+                                            should_exit = true;
+                                        }
+                                        println!("{check}");
+                                    }
+                                    app_context.runtime.shutdown_standalone(&app_context).await;
+                                    if should_exit {
+                                        exit(1);
+                                    }
+                                }
+                                Err(err) => {
+                                    app_context.runtime.shutdown_standalone(&app_context).await;
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        _ => unreachable!("handled by earlier CLI dispatch tiers"),
+                    }
+                }
+            }
         }
     }
     Ok(())
 }
 
 #[cfg(not(feature = "with-db"))]
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity)]
 pub async fn main<H: Hooks>() -> crate::Result<()> {
     let cli = Cli::parse();
-    let environment: Environment = cli.environment.unwrap_or_else(resolve_from_env).into();
 
-    let config = H::load_config(&environment).await?;
-    let app_context = create_context::<H>(&environment, config).await?;
-
-    if !H::init_logger(&app_context)? {
-        logger::init::<H>(&app_context.config.logger)?;
-    }
-
-    let task_span = create_root_span(&environment);
-    let _guard = task_span.enter();
-
+    // Tier 1: pure local commands (no config load, no AppContext or ActorSystem).
     match cli.command {
-        Commands::Start {
-            worker,
-            server_and_worker,
-            all,
-            binding,
-            port,
-            no_banner,
-        } => {
-            let start_mode = worker.map_or(
-                if server_and_worker {
-                    StartMode::ServerAndWorker
-                } else if all {
-                    StartMode::All
-                } else {
-                    StartMode::ServerOnly
-                },
-                |tags| StartMode::WorkerOnly { tags },
-            );
-
-            let boot_result = create_app::<H>(start_mode, &environment, app_context.config).await?;
-            let serve_params = ServeParams {
-                port: port.map_or(boot_result.app_context.config.server.port, |p| p),
-                binding: binding.map_or(
-                    boot_result.app_context.config.server.binding.to_string(),
-                    |b| b,
-                ),
-            };
-            start::<H>(boot_result, serve_params, no_banner).await?;
-        }
-        Commands::Routes {} => show_list_endpoints::<H>(&app_context),
-        Commands::Middleware { show_config } => {
-            let middlewares = list_middlewares::<H>(&app_context);
-            for middleware in middlewares.iter().filter(|m| m.enabled) {
-                println!(
-                    "{:<22} {}",
-                    middleware.id.bold(),
-                    if show_config {
-                        middleware.detail.as_str()
-                    } else {
-                        ""
-                    }
-                );
-            }
-            println!("\n");
-            for middleware in middlewares.iter().filter(|m| !m.enabled) {
-                println!("{:<22} (disabled)", middleware.id.bold().dimmed(),);
-            }
-        }
-        Commands::Task { name, params } => {
-            let vars = task::Vars::from_cli_args(params);
-            run_task::<H>(&app_context, name.as_ref(), &vars).await?;
-        }
-        #[cfg(any(feature = "bg_redis", feature = "bg_pg", feature = "bg_sqlt"))]
-        Commands::Jobs { command } => {
-            handle_job_command::<H>(command, &environment, app_context.config).await?
-        }
-        Commands::Scheduler {
-            name,
-            config_path,
-            tag,
-            list,
-        } => {
-            run_scheduler::<H>(&app_context, config_path.as_ref(), name, tag, list).await?;
-        }
-        #[cfg(debug_assertions)]
-        Commands::Generate { component } => {
-            handle_generate_command::<H>(component, &app_context.config)?;
-        }
-        Commands::Doctor {
-            config: config_arg,
-            production,
-        } => {
-            if config_arg {
-                println!("{}", &app_context.config);
-                println!("Environment: {}", &environment);
-            } else {
-                let mut should_exit = false;
-                for (_, check) in doctor::run_all::<H>(&app_context, production).await? {
-                    if !should_exit && !check.valid() {
-                        should_exit = true;
-                    }
-                    println!("{check}");
-                }
-                if should_exit {
-                    exit(1);
-                }
-            }
-        }
         Commands::Version {} => {
-            println!("{}", H::app_version(),);
+            println!("{}", H::app_version());
+            return Ok(());
         }
         Commands::Watch {
             worker,
             server_and_worker,
         } => {
-            // cargo-watch  -s 'cargo pipi start'
-            let mut cmd_str = String::from("cargo pipi start");
+            return run_watch_command(worker, server_and_worker);
+        }
+        command => {
+            let environment: Environment = cli.environment.unwrap_or_else(resolve_from_env).into();
+            let config = H::load_config(&environment).await?;
 
-            if let Some(worker_tags) = worker {
-                if worker_tags.is_empty() {
-                    cmd_str.push_str(" --worker");
-                } else {
-                    write!(cmd_str, " --worker={}", worker_tags.join(","))
-                        .expect("Failed to write to string");
+            // Tier 2: config-only commands (no Queue/Cache connection or AppContext).
+            match command {
+                Commands::Doctor { config: true, .. } => {
+                    println!("{config}");
+                    println!("Environment: {environment}");
+                    return Ok(());
                 }
-            } else if server_and_worker {
-                cmd_str.push_str(" --server-and-worker");
-            }
+                #[cfg(debug_assertions)]
+                Commands::Generate { component } => {
+                    init_cli_logger_from_config::<H>(&config)?;
+                    let task_span = create_root_span(&environment);
+                    let _guard = task_span.enter();
+                    return handle_generate_command::<H>(component, &config);
+                }
+                Commands::Task { name: None, .. } => {
+                    init_cli_logger_from_config::<H>(&config)?;
+                    let task_span = create_root_span(&environment);
+                    let _guard = task_span.enter();
+                    list_tasks::<H>();
+                    return Ok(());
+                }
+                Commands::Scheduler {
+                    name,
+                    config_path,
+                    tag,
+                    list,
+                } => {
+                    init_cli_logger_from_config::<H>(&config)?;
+                    let task_span = create_root_span(&environment);
+                    let _guard = task_span.enter();
+                    return run_scheduler_with_config::<H>(
+                        &environment,
+                        &config,
+                        config_path.as_ref(),
+                        name,
+                        tag,
+                        list,
+                    )
+                    .await;
+                }
+                // Tier 3: single AppContext bootstrap + guaranteed teardown.
+                runtime_command => {
+                    let app_context = create_context::<H>(&environment, config).await?;
+                    if let Err(err) = init_cli_logger_with_context::<H>(&app_context) {
+                        app_context.runtime.shutdown_standalone(&app_context).await;
+                        return Err(err);
+                    }
 
-            cmd("cargo-watch", &["-s", &cmd_str]).run().map_err(|err| {
-                Error::Message(format!(
-                    "failed to start with `cargo-watch`. Did you `cargo install \
-                         cargo-watch`?. error details: `{err}`",
-                ))
-            })?;
+                    let task_span = create_root_span(&environment);
+                    let _guard = task_span.enter();
+
+                    match runtime_command {
+                        Commands::Start {
+                            worker,
+                            server_and_worker,
+                            all,
+                            binding,
+                            port,
+                            no_banner,
+                        } => {
+                            let start_mode = worker.map_or(
+                                if server_and_worker {
+                                    StartMode::ServerAndWorker
+                                } else if all {
+                                    StartMode::All
+                                } else {
+                                    StartMode::ServerOnly
+                                },
+                                |tags| StartMode::WorkerOnly { tags },
+                            );
+
+                            let boot_result =
+                                boot_with_context::<H>(start_mode, app_context).await?;
+                            let serve_params = ServeParams {
+                                port: port.unwrap_or(boot_result.app_context.config.server.port),
+                                binding: binding.unwrap_or_else(|| {
+                                    boot_result.app_context.config.server.binding.clone()
+                                }),
+                            };
+                            start::<H>(boot_result, serve_params, no_banner).await?;
+                        }
+                        Commands::Routes {} => {
+                            show_list_endpoints::<H>(&app_context);
+                            app_context.runtime.shutdown_standalone(&app_context).await;
+                        }
+                        Commands::Middleware { show_config } => {
+                            print_middlewares::<H>(&app_context, show_config);
+                            app_context.runtime.shutdown_standalone(&app_context).await;
+                        }
+                        Commands::Task {
+                            name: Some(name),
+                            params,
+                        } => {
+                            let vars = task::Vars::from_cli_args(params);
+                            let res = run_task::<H>(&app_context, Some(&name), &vars).await;
+                            app_context.runtime.shutdown_standalone(&app_context).await;
+                            res?;
+                        }
+                        #[cfg(any(feature = "bg_redis", feature = "bg_pg", feature = "bg_sqlt"))]
+                        Commands::Jobs { command } => {
+                            let res = handle_job_command(&app_context, command).await;
+                            app_context.runtime.shutdown_standalone(&app_context).await;
+                            res?;
+                        }
+                        Commands::Doctor {
+                            config: false,
+                            production,
+                        } => {
+                            let mut should_exit = false;
+                            let res = doctor::run_all::<H>(&app_context, production).await;
+                            match res {
+                                Ok(checks) => {
+                                    for (_, check) in checks {
+                                        if !should_exit && !check.valid() {
+                                            should_exit = true;
+                                        }
+                                        println!("{check}");
+                                    }
+                                    app_context.runtime.shutdown_standalone(&app_context).await;
+                                    if should_exit {
+                                        exit(1);
+                                    }
+                                }
+                                Err(err) => {
+                                    app_context.runtime.shutdown_standalone(&app_context).await;
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        _ => unreachable!("handled by earlier CLI dispatch tiers"),
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -1211,16 +1325,10 @@ fn create_root_span(environment: &Environment) -> tracing::Span {
 }
 
 #[cfg(any(feature = "bg_redis", feature = "bg_pg", feature = "bg_sqlt"))]
-async fn handle_job_command<H: Hooks>(
-    command: JobsCommands,
-    environment: &Environment,
-    config: Config,
-) -> crate::Result<()> {
-    let app_context = create_context::<H>(environment, config).await?;
-    let queue = app_context.queue_provider.unwrap_or_else(|| {
-        println!("queue not configured");
-        exit(1);
-    });
+async fn handle_job_command(app_context: &AppContext, command: JobsCommands) -> crate::Result<()> {
+    let Some(queue) = app_context.queue_provider.as_ref() else {
+        return Err(Error::QueueProviderMissing);
+    };
 
     match &command {
         JobsCommands::Cancel { name } => queue.cancel_jobs(name).await,

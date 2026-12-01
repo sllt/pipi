@@ -16,7 +16,7 @@ use dashmap::DashMap;
 
 use crate::{
     bgworker::{self, Queue},
-    boot::{shutdown_signal, BootResult, ServeParams, StartMode},
+    boot::{BootResult, ServeParams, StartMode},
     cache::{self},
     config::Config,
     controller::{
@@ -270,6 +270,10 @@ pub struct AppContext {
     pub cache: Arc<cache::Cache>,
     /// Shared store for arbitrary application data
     pub shared_store: Arc<SharedStore>,
+    /// Built-in Taozi dual-mode actor system (instance-isolated, zero global singletons)
+    pub actors: taozi::ActorSystem,
+    /// Stateful supervision runtime kernel managing lifecycle, compute gate, and async job pool
+    pub runtime: Arc<crate::runtime::RuntimeKernel>,
 }
 
 /// A trait that defines hooks for customizing and extending the behavior of a
@@ -326,6 +330,10 @@ pub trait Hooks: Send {
     /// Start serving the Axum web application on the specified address and
     /// port.
     ///
+    /// Graceful shutdown marks the runtime `Quiescing` (`/_readiness` -> `503`) and lets
+    /// Axum drain in-flight HTTP requests while `compute`, `async_jobs`, and `app` actors stay
+    /// alive, enforcing `runtime.http_drain_timeout()`.
+    ///
     /// # Returns
     /// A Result indicating success () or an error if the server fails to start.
     async fn serve(app: AxumRouter, ctx: &AppContext, serve_params: &ServeParams) -> Result<()> {
@@ -335,19 +343,49 @@ pub trait Hooks: Send {
         ))
         .await?;
 
-        let cloned_ctx = ctx.clone();
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!("shutting down...");
-            Self::on_shutdown(&cloned_ctx).await;
-        })
-        .await?;
+        let runtime = Arc::clone(&ctx.runtime);
+        let drain_started = Arc::new(tokio::sync::Notify::new());
+        let drain_started_tx = Arc::clone(&drain_started);
+        let drain_timeout = ctx.runtime.http_drain_timeout();
 
-        Ok(())
+        let serve_fut = std::future::IntoFuture::into_future(
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                runtime.wait_for_shutdown_trigger().await;
+                tracing::info!("shutting down HTTP server...");
+                runtime.begin_quiesce();
+                drain_started_tx.notify_waiters();
+            }),
+        );
+
+        tokio::pin!(serve_fut);
+
+        let serve_res = tokio::select! {
+            res = &mut serve_fut => res.map_err(Into::into),
+            () = drain_started.notified() => {
+                match tokio::time::timeout(drain_timeout, &mut serve_fut).await {
+                    Ok(res) => res.map_err(Into::into),
+                    Err(_) => {
+                        tracing::warn!(
+                            timeout_ms = drain_timeout.as_millis(),
+                            "HTTP graceful drain timed out; proceeding with runtime shutdown"
+                        );
+                        Ok(())
+                    }
+                }
+            }
+        };
+
+        // When `serve` is invoked standalone (outside `boot::start`), finish graceful teardown
+        // AFTER in-flight HTTP requests have drained.
+        if !ctx.runtime.is_coordinator_managed() {
+            let _ = ctx.runtime.complete_shutdown::<Self>(ctx).await;
+        }
+
+        serve_res
     }
 
     /// Override and return `Ok(true)` to provide an alternative logging and
@@ -415,6 +453,18 @@ pub trait Hooks: Send {
     // Provides the options to change Pipi [`AppContext`] after initialization.
     async fn after_context(ctx: AppContext) -> Result<AppContext> {
         Ok(ctx)
+    }
+
+    /// Register application-level Taozi actors (`Shared` / `Pinned`), supervised daemons,
+    /// and programmatic cron jobs on `"pipi/app"` and `"pipi/cron"`.
+    ///
+    /// # Errors
+    /// Returns an error if actor spawning, cron expression parsing, or daemon startup fails.
+    async fn register_runtime(
+        _reg: &mut crate::runtime::RuntimeRegistry<'_>,
+        _ctx: &AppContext,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Connects custom workers to the application using the provided

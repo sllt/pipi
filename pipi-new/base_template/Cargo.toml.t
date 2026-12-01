@@ -22,6 +22,7 @@ pipi = { package = "pipi-rs", {{settings.pipi_version_text}} {%- if not settings
 pipi = { workspace = true {% if feature_list | length > 0 %}, features = {{feature_list}}{% endif %} }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
+taozi = { version = "0.1" }
 tokio = { version = "1.45", default-features = false, features = [
   "rt-multi-thread",
 ] }

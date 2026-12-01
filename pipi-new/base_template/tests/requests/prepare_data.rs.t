@@ -3,7 +3,7 @@ use pipi::{app::AppContext, TestServer};
 use {{settings.module_name}}::{models::users, views::auth::LoginResponse};
 
 const USER_EMAIL: &str = "test@pipi.com";
-const USER_PASSWORD: &str = "1234";
+const USER_PASSWORD: &str = "12341234";
 
 pub struct LoggedInUser {
     pub user: users::Model,
@@ -26,11 +26,11 @@ pub async fn init_user_login(request: &TestServer, ctx: &AppContext) -> LoggedIn
         .await
         .unwrap();
 
-    let verify_payload = serde_json::json!({
-        "token": user.email_verification_token,
-    });
+    let token = user
+        .email_verification_token
+        .expect("email verification token");
 
-    request.post("/api/auth/verify").json(&verify_payload).await;
+    request.get(&format!("/api/auth/verify/{token}")).await;
 
     let response = request
         .post("/api/auth/login")

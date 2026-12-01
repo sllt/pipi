@@ -27,4 +27,5 @@ pub struct Model {
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+#[allow(clippy::empty_enums)]
 pub enum Relation {}

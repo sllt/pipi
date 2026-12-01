@@ -135,3 +135,20 @@ fn test_tests_mod_rs(#[values(DBOption::None, DBOption::Sqlite, DBOption::Postgr
         assertion::string::assert_str_not_exists(&content, "mod models;");
     }
 }
+
+#[rstest]
+fn test_production_config_generated(
+    #[values(DBOption::None, DBOption::Sqlite, DBOption::Postgres)] db: DBOption,
+) {
+    let generator = run_generator(db.clone());
+    let prod_path = generator.path("config/production.yaml");
+    let raw = std::fs::read_to_string(&prod_path).expect("could not open production.yaml");
+    assert!(!raw.trim().is_empty(), "production.yaml must not be empty");
+    let content = assertion::yaml::load(prod_path);
+    assertion::yaml::assert_path_value_eq_string(&content, &["logger", "format"], "json");
+    if db.enable() {
+        assertion::yaml::assert_path_value_eq_bool(&content, &["database", "auto_migrate"], false);
+    } else {
+        assertion::yaml::assert_path_is_empty(&content, &["database"]);
+    }
+}

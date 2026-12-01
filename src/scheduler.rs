@@ -5,22 +5,22 @@ use std::{
     collections::HashMap,
     fmt, io,
     path::{Path, PathBuf},
-    sync::OnceLock,
-    time::{Duration, Instant},
+    process::Stdio,
+    sync::{atomic::AtomicUsize, Arc, Mutex},
+    time::Duration,
 };
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use tokio_cron_scheduler::{JobScheduler, JobSchedulerError};
-use uuid::Uuid;
 
-use crate::{app::Hooks, environment::Environment, task::Tasks};
-
-static RE_IS_CRON_SYNTAX: OnceLock<Regex> = OnceLock::new();
-
-fn get_re_is_cron_syntax() -> &'static Regex {
-    RE_IS_CRON_SYNTAX.get_or_init(|| Regex::new(r"^[\*\d]").unwrap())
-}
+use crate::{
+    app::Hooks,
+    environment::Environment,
+    runtime::cron::{
+        parse_cron_schedule, CronJobAction, CronJobOptions, CronJobSpec, CronSupervisorActor,
+        CronSupervisorHandle, OverlapPolicy, SubprocessJobSpec,
+    },
+    task::Tasks,
+};
 
 /// Errors that may occur while operating the scheduler.
 #[derive(thiserror::Error, Debug)]
@@ -34,14 +34,14 @@ pub enum Error {
     #[error("Scheduler config file not found in path: '{}'", path.display())]
     ConfigNotFound { path: PathBuf, error: io::Error },
 
-    #[error("Invalid scheduler config schema. err: '{}'", error.as_display())]
+    #[error("Invalid scheduler config schema. err: '{}'", error)]
     InvalidConfigSchema { error: serde_yaml::Error },
 
-    #[error("Invalid cron {cron}. err: '{}'", error.as_display())]
+    #[error("Invalid cron {cron}. err: '{error}'")]
     InvalidCronSyntax { cron: String, error: String },
 
-    #[error(transparent)]
-    Question(#[from] JobSchedulerError),
+    #[error("scheduler runtime error: {0}")]
+    Runtime(String),
 
     #[error(transparent)]
     IO(#[from] std::io::Error),
@@ -187,25 +187,50 @@ impl Job {
 }
 
 impl JobDescription {
-    /// Executes the job command and returns the output.
+    /// Executes the job command synchronously and returns the output.
     ///
     /// # Errors
     ///
     /// In addition to all the IO errors possible
     pub fn run(&self) -> io::Result<std::process::Output> {
         tracing::info!(command = &self.command, "execute job command");
-        let mut exec_job =
-            duct_sh::sh_dangerous(&self.command).env("PIPI_ENV", self.environment.to_string());
-        exec_job = match self.output {
-            Output::Silent => exec_job.stdout_null().stderr_null(),
-            Output::STDOUT => exec_job,
+        let mut cmd = {
+            #[cfg(unix)]
+            {
+                let mut c = std::process::Command::new("sh");
+                c.arg("-c").arg(&self.command);
+                c
+            }
+            #[cfg(windows)]
+            {
+                let mut c = std::process::Command::new("cmd");
+                c.arg("/C").arg(&self.command);
+                c
+            }
         };
-
-        exec_job.run()
+        cmd.env("PIPI_ENV", self.environment.to_string());
+        if matches!(self.output, Output::Silent) {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        cmd.output()
     }
 }
 
 impl Scheduler {
+    #[must_use]
+    pub(crate) fn binary_path(&self) -> &Path {
+        &self.binary_path
+    }
+
+    #[must_use]
+    pub(crate) fn default_output(&self) -> &Output {
+        &self.default_output
+    }
+
+    #[must_use]
+    pub(crate) fn environment(&self) -> &Environment {
+        &self.environment
+    }
     /// Creates a new scheduler instance from the given configuration file.
     ///
     /// # Errors
@@ -286,94 +311,63 @@ impl Scheduler {
         Self { jobs, ..self }
     }
 
-    /// Runs the scheduled jobs according to their cron expressions.
+    /// Runs the scheduled jobs according to their cron expressions on a supervised Taozi
+    /// `CronSupervisorActor` until a shutdown signal is received.
     ///
     /// # Errors
     ///
-    /// When could not add job to the scheduler
+    /// When a cron expression is invalid or the scheduler supervisor fails to start.
     pub async fn run(self) -> Result<()> {
-        let mut sched = JobScheduler::new().await?;
-
+        let mut specs = Vec::with_capacity(self.jobs.len());
         for (job_name, job) in &self.jobs {
-            let job_description =
-                job.prepare_command(&self.binary_path, &self.default_output, &self.environment);
-
-            let cron_syntax = if get_re_is_cron_syntax().is_match(&job.cron) {
-                job.cron.clone()
-            } else {
-                english_to_cron::str_cron_syntax(&job.cron).map_err(|err| {
-                    Error::InvalidCronSyntax {
-                        cron: job.cron.clone(),
-                        error: err.to_string(),
-                    }
-                })?
-            };
-
-            if job.run_on_start {
-                let job_description = job_description.clone();
-                let job_name = job_name.clone();
-                sched
-                    .add(tokio_cron_scheduler::Job::new_one_shot_async(
-                        Duration::from_secs(0),
-                        move |uuid, _l| {
-                            let job_description = job_description.clone();
-                            let job_name = job_name.clone();
-                            Box::pin(async move {
-                                execute_job(job_name.as_str(), uuid, &job_description);
-                            })
-                        },
-                    )?)
-                    .await?;
-            }
-
-            let job_name = job_name.clone();
-            sched
-                .add(tokio_cron_scheduler::Job::new_async(
-                    cron_syntax.as_str(),
-                    move |uuid, mut _l| {
-                        let job_description = job_description.clone();
-                        let job_name = job_name.clone();
-                        Box::pin(async move {
-                            execute_job(job_name.as_str(), uuid, &job_description);
-                        })
-                    },
-                )?)
-                .await?;
+            let schedule = parse_cron_schedule(&job.cron)?;
+            specs.push(CronJobSpec {
+                name: job_name.clone(),
+                schedule,
+                options: CronJobOptions {
+                    overlap: OverlapPolicy::SkipIfRunning,
+                    timeout: None,
+                    run_on_start: job.run_on_start,
+                },
+                action: CronJobAction::Subprocess(SubprocessJobSpec {
+                    binary_path: self.binary_path.clone(),
+                    run: job.run.clone(),
+                    shell: job.shell,
+                    output: job
+                        .output
+                        .clone()
+                        .unwrap_or_else(|| self.default_output.clone()),
+                    environment: self.environment.clone(),
+                }),
+            });
         }
 
-        sched.start().await?;
+        let sys = taozi::ActorSystem::try_builder("pipi_scheduler")
+            .map_err(|err| Error::Runtime(err.to_string()))?
+            .worker_count(1)
+            .build();
 
-        tokio::signal::ctrl_c().await?;
-        sched.shutdown().await?;
+        let total_active = Arc::new(AtomicUsize::new(0));
+        let drained = Arc::new(tokio::sync::Notify::new());
+        let job_pids = Arc::new(Mutex::new(Vec::new()));
 
+        let supervisor = CronSupervisorActor::new(
+            specs,
+            Arc::clone(&total_active),
+            Arc::clone(&drained),
+            Arc::clone(&job_pids),
+        );
+        let sup_pid = sys
+            .spawn_named("cron", supervisor)
+            .await
+            .map_err(|err| Error::Runtime(err.to_string()))?;
+        let handle = CronSupervisorHandle::new(job_pids, total_active, drained);
+
+        crate::boot::shutdown_signal().await;
+        handle.drain(Duration::from_secs(5)).await;
+        let _ = sys.stop_pid(sup_pid.pid(), taozi::StopReason::Shutdown);
+        let _ = sys.shutdown(Duration::from_secs(5)).await;
         Ok(())
-    }
-}
-
-fn execute_job(job_name: &str, uuid: Uuid, job_description: &JobDescription) {
-    let task_span = tracing::span!(
-        tracing::Level::DEBUG,
-        "run_job",
-        job_name,
-        job_id = ?uuid,
-    );
-    let start = Instant::now();
-    let _guard = task_span.enter();
-    match job_description.run() {
-        Ok(output) => {
-            tracing::debug!(
-                duration = ?start.elapsed(),
-                status_code = output.status.code(),
-                "execute scheduler job finished"
-            );
-        }
-        Err(err) => {
-            tracing::error!(
-                duration = ?start.elapsed(),
-                error = %err,
-                "failed to execute scheduler job in sub process"
-            );
-        }
     }
 }
 
@@ -438,9 +432,8 @@ jobs:
 
     #[test]
     pub fn can_load_from_config_local_config() {
-        let (_, _tree) = setup_scheduler_config();
-        // If we got here, the setup was successful
-        assert!(true);
+        let (scheduler, _tree) = setup_scheduler_config();
+        assert!(!scheduler.jobs.is_empty());
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ pub mod wizard;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Matching minimal Pipi version.
-pub const PIPI_VERSION: &str = "0.1.1";
+pub const PIPI_VERSION: &str = "0.2.0";
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {

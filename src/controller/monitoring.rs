@@ -28,20 +28,57 @@ pub async fn ping() -> Result<Response> {
     format::json(Health { ok: true })
 }
 
-/// Check application ping endpoint
-///
-/// # Errors
-/// This function always returns `Ok` with a JSON response indicating the
-pub async fn health() -> Result<Response> {
-    format::json(Health { ok: true })
+/// Check application liveness, fatal runtime faults, and optional Taozi actor deadlock cycles.
+pub async fn health(State(ctx): State<AppContext>) -> (StatusCode, Response) {
+    if ctx.runtime.has_fatal_fault() {
+        tracing::error!(
+            fault = ?ctx.runtime.fatal_fault(),
+            "health_runtime_fatal_fault"
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format::json(Health { ok: false }).into_response(),
+        );
+    }
+
+    if ctx.config.runtime.deadlock_check {
+        let cycles = ctx.actors.detect_deadlock_cycles();
+        if !cycles.is_empty() {
+            tracing::error!(
+                cycle_count = cycles.len(),
+                cycles = ?cycles,
+                "health_actor_deadlock_detected"
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format::json(Health { ok: false }).into_response(),
+            );
+        }
+    }
+
+    (
+        StatusCode::OK,
+        format::json(Health { ok: true }).into_response(),
+    )
 }
 
-/// Check the readiness of the application by sending a ping request to
-/// Redis or the DB (depending on feature flags) to ensure connection liveness.
+/// Check the readiness of the application by checking runtime lifecycle / required daemons first
+/// (zero-I/O fast path during `Quiescing` or daemon backoff), then sending ping checks to
+/// DB, Queue, and Cache.
 ///
 /// # Errors
 /// All errors are logged, and the readiness status is returned as a JSON response.
 pub async fn readiness(State(ctx): State<AppContext>) -> (StatusCode, Response) {
+    if !ctx.runtime.is_ready() {
+        tracing::warn!(
+            phase = ?ctx.runtime.phase(),
+            "readiness_runtime_not_ready"
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format::json(Health { ok: false }).into_response(),
+        );
+    }
     // Check database connection
     #[cfg(feature = "with-db")]
     if let Err(error) = &ctx.db.ping().await {

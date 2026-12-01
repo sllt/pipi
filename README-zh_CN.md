@@ -35,7 +35,7 @@ cargo install sea-orm-cli # 仅使用数据库功能时需要
 CLI crate 名称是 `pipi-cli`，安装后的命令仍然是 `pipi`。`pipi new` 生成的新项目会依赖 `pipi-rs` 框架 crate:
 
 ```toml
-pipi = { package = "pipi-rs", version = "0.1.1" }
+pipi = { package = "pipi-rs", version = "0.2.0" }
 ```
 
 如果你在本地同时开发框架和新项目，可以用本地路径覆盖生成模板中的依赖来源:
